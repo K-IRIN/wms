@@ -181,7 +181,7 @@ public class AgvTaskLifecycle {
             }
             case TASK_RETURNING -> {
                 int moved = hooks.move(agv, task, agv.getHomeX(), agv.getHomeY());
-                addDistance(task, moved, false);
+                addDistance(task, moved, true);
                 if (agv.getPosX() == agv.getHomeX() && agv.getPosY() == agv.getHomeY()) {
                     task.setFinishTime(LocalDateTime.now());
                     changeTaskStatus(task, TASK_DONE, "执行完成，" + agv.getAgvCode() + " 回到待命区");
@@ -198,9 +198,10 @@ public class AgvTaskLifecycle {
     }
 
     /**
-     * 累加任务里程（阶段 5.2）。
+     * 累加任务里程（阶段 5.2；M0 修正口径）。
      *
-     * <p>空驶段 = 前往取货的行驶格数；载货段 = 载货行驶（前往卸货 + 返回待命区）的格数。
+     * <p>空驶段 = 前往取货 + 返回待命区的行驶格数；载货段 = 前往卸货的行驶格数。
+     * 返回待命区车上是空的，必须计入空驶，否则空驶率被系统性低估。
      */
     private void addDistance(WmsAgvTask task, int movedCells, boolean emptyRun) {
         if (movedCells <= 0) {

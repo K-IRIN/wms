@@ -218,11 +218,13 @@ public class AgvEngineService {
     @org.springframework.beans.factory.annotation.Value("${wms.agv.reservation:false}")
     private boolean reservationEnabled;
 
-    /** 停滞看门狗阈值（tick）：任务状态与车辆位置连续不变超过该值即回收 */
-    private static final int STALL_TICKS = 120;
+    /** 停滞看门狗阈值（tick）：任务状态与车辆位置连续不变超过该值即回收（M0：30 tick 即判"静默卡死"） */
+    private static final int STALL_TICKS = 30;
 
     /** taskId -> [status, posX, posY, 连续未变化 tick 数] */
     private final Map<Long, long[]> taskProgress = new java.util.concurrent.ConcurrentHashMap<>();
+    /** taskId -> 被停滞看门狗回收的次数；连续两次以上则强制换车，不再回落到"唯一可选"的那台 */
+    private final Map<Long, Integer> stallRecycles = new java.util.concurrent.ConcurrentHashMap<>();
     /** 最近 tick 耗时（毫秒），最多保留 3600 个（1 小时） */
     private final ConcurrentLinkedDeque<Long> tickDurations = new ConcurrentLinkedDeque<>();
 
@@ -345,18 +347,20 @@ public class AgvEngineService {
             // 距离取货点曼哈顿距离最近的 AGV 优先；近+负载惩罚策略额外叠加负载分（阶段 5.3）
             // 刚在这单上出过问题的车尽量避开（修 D4）
             Long avoidId = lifecycle.avoidAgv(task.getId());
+            int stalls = stallRecycles.getOrDefault(task.getId(), 0);
             WmsAgvDevice best = idleAgvs.stream()
                     .filter(a -> !a.getId().equals(avoidId))
                     .min(Comparator.comparingInt(a -> assignScore(a, from, loadMap)))
                     .orElse(null);
-            if (best == null) {
-                // 只有那台"出过问题"的车可选时也允许派它，避免任务饿死
+            if (best == null && stalls < 2) {
+                // 只有那台"出过问题"的车可选时也允许派它，避免任务饿死；
+                // 但同一单已被看门狗回收 ≥2 次，说明这台车就是走不通，强制换车（M0）
                 best = idleAgvs.stream()
                         .min(Comparator.comparingInt(a -> assignScore(a, from, loadMap)))
                         .orElse(null);
             }
             if (best == null) {
-                return;
+                continue;
             }
             // P1-2：只在任务仍是"待分配"时抢占成功，避免与手动派单/取消并发时重复派单
             if (claimAndStart(task, best, idleAgvs)) {
@@ -398,6 +402,7 @@ public class AgvEngineService {
         task.setErrorMsg(null);
         // 该任务已重新派发：清掉冷却与避让记录
         lifecycle.clearCooldown(task.getId());
+        stallRecycles.remove(task.getId());
         best.setStatus(AGV_RUNNING);
         deviceService.updateById(best);
         idleAgvs.remove(best);
@@ -560,6 +565,7 @@ public class AgvEngineService {
             }
             if (prev[3] >= STALL_TICKS) {
                 taskProgress.remove(task.getId());
+                stallRecycles.merge(task.getId(), 1, Integer::sum);
                 lifecycle.recycleTask(task, agv, "任务连续 " + STALL_TICKS + " tick 无进展，自动回收重排");
             }
         }
@@ -1852,6 +1858,8 @@ public class AgvEngineService {
         waitingThisTick.clear();
         waitStage.clear();
         waitTicksByAgv.clear();
+        taskProgress.clear();
+        stallRecycles.clear();
         dockQueueWaiters.clear();
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("clearedTasks", tasks);

@@ -10,6 +10,7 @@
   - 东侧两个月台（A01-DOCK-OUT、A01-DOCK-NOUT）是发货口：货位 -> 月台
 所有路线引用真实库位，禁止 resolvePos 兜底坐标。
 """
+import datetime
 import json
 import os
 import sys
@@ -108,6 +109,34 @@ def build_routes(docks, shelves):
     return routes
 
 
+def _parse_dt(value):
+    if not value:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def compute_makespan(rows):
+    """makespan = 最后一单 dropDoneTime（缺省 finishTime）− 第一单 createTime。
+
+    未收敛时调用方写 None，禁止拿墙钟冒充 makespan。
+    """
+    starts = [_parse_dt(r.get("createTime")) for r in rows]
+    ends = []
+    for r in rows:
+        if r.get("status") != 6:
+            continue
+        end = _parse_dt(r.get("dropDoneTime")) or _parse_dt(r.get("finishTime"))
+        if end:
+            ends.append(end)
+    starts = [t for t in starts if t]
+    if not starts or not ends:
+        return None
+    return round((max(ends) - min(starts)).total_seconds(), 1)
+
+
 def run_experiment(token, strategy, routes, max_seconds=600, agv_count=24):
     call("POST", "/agv/task/reset", {"agvCount": agv_count, "strategy": strategy}, token)
     time.sleep(2)
@@ -117,22 +146,27 @@ def run_experiment(token, strategy, routes, max_seconds=600, agv_count=24):
               "priority": 1, "taskType": "9.6-" + strategy}, token)
     start = time.time()
     done = 0
+    cancelled = 0
     converged = False
     rows = []
     while time.time() - start < max_seconds:
         rows = tasks(token)
         alive = [r for r in rows if r.get("status") in (0, 1, 2, 3, 4, 5)]
-        done = len([r for r in rows if r.get("status") in (6, 7)]) if rows else 0
+        done = len([r for r in rows if r.get("status") == 6])
+        cancelled = len([r for r in rows if r.get("status") == 7])
         if rows and not alive:
             converged = True
             break
         time.sleep(2)
-    elapsed = round(time.time() - start, 1)
+    wall_s = round(time.time() - start, 1)
+    makespan = compute_makespan(rows) if converged else None
     m = metrics(token)
     return {
         "strategy": strategy,
-        "elapsed": elapsed,
+        "wall_s": wall_s,
+        "makespan": makespan,
         "done": done,
+        "cancelled": cancelled,
         "converged": converged,
         "total": len(rows),
         "deadlock": m.get("deadlockCount"),
@@ -185,31 +219,39 @@ def main():
     log("")
     log("## 2. 对照组 A：nearest（%d 单，4 门单向流）" % len(routes))
     a = run_experiment(token, "nearest", routes)
-    log("  - 耗时 %ss，完成 %s/%s 单，收敛 %s，deadlock %s 次，congestion %s 次，"
+    log("  - makespan %ss，墙钟 %ss，完成 %s/%s，取消 %s，收敛 %s，deadlock %s 次，congestion %s 次，"
         "平均等待车数 %s，预约格 %s，标签 %r"
-        % (a["elapsed"], a["done"], a["total"], a["converged"], a["deadlock"],
-           a["congestion"], a["avgWait"], a["reserved"], a["label"]))
+        % (a["makespan"], a["wall_s"], a["done"], a["total"], a["cancelled"], a["converged"],
+           a["deadlock"], a["congestion"], a["avgWait"], a["reserved"], a["label"]))
 
     log("")
     log("## 3. 对照组 B：batch（%d 单，同路线）" % len(routes))
     b = run_experiment(token, "batch", routes)
-    log("  - 耗时 %ss，完成 %s/%s 单，收敛 %s，deadlock %s 次，congestion %s 次，"
+    log("  - makespan %ss，墙钟 %ss，完成 %s/%s，取消 %s，收敛 %s，deadlock %s 次，congestion %s 次，"
         "平均等待车数 %s，预约格 %s，标签 %r"
-        % (b["elapsed"], b["done"], b["total"], b["converged"], b["deadlock"],
-           b["congestion"], b["avgWait"], b["reserved"], b["label"]))
+        % (b["makespan"], b["wall_s"], b["done"], b["total"], b["cancelled"], b["converged"],
+           b["deadlock"], b["congestion"], b["avgWait"], b["reserved"], b["label"]))
 
     log("")
     log("## 4. 对比（A + B 双重口径）")
     if a["done"] > 0 and b["done"] > 0 and a["avgWait"]:
-        ratio = b["elapsed"] / a["elapsed"] if a["elapsed"] else float("inf")
+        if a["makespan"] and b["makespan"]:
+            ratio = b["makespan"] / a["makespan"]
+            log("  - batch / nearest makespan 比 = %.3f" % ratio)
+            check(b["makespan"] <= a["makespan"] * 0.8,
+                  "A：batch makespan <= nearest 的 80%%（%ss vs %ss）"
+                  % (b["makespan"], a["makespan"]))
+        else:
+            log("  - makespan 为 null（至少一组未收敛），A 无法比较")
+            check(False, "A：batch makespan <= nearest 的 80%（未收敛，无法比较）")
         wait_ratio = (b["avgWait"] / a["avgWait"]) if a["avgWait"] else float("inf")
-        log("  - batch / nearest 耗时比 = %.3f" % ratio)
         log("  - batch / nearest 平均等待比 = %.3f" % wait_ratio)
-        check(b["elapsed"] <= a["elapsed"] * 0.8,
-              "A：batch 完成时间 <= nearest 的 80%%（%.1fs vs %.1fs）"
-              % (b["elapsed"], a["elapsed"]))
-        check(a["converged"] and b["converged"] and b["done"] >= len(routes),
-              "B-1：两组 %d 单全部收敛（nearest %s/%s，batch %s/%s）"
+        check(a["cancelled"] == 0 and b["cancelled"] == 0,
+              "B-0：两组取消数必须为 0（nearest %s，batch %s）"
+              % (a["cancelled"], b["cancelled"]))
+        check(a["converged"] and b["converged"]
+              and a["done"] == len(routes) and b["done"] == len(routes),
+              "B-1：两组 %d 单全部收敛且全部完成（nearest %s/%s，batch %s/%s）"
               % (len(routes), a["done"], a["total"], b["done"], b["total"]))
         check(wait_ratio <= 0.8,
               "B-2：batch 平均等待 <= nearest 的 80%%（比 %.3f）" % wait_ratio)
