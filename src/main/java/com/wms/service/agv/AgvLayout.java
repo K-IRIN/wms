@@ -29,6 +29,7 @@ public class AgvLayout {
 
     public static final String V1 = "v1";
     public static final String V2 = "v2";
+    public static final String V3 = "v3";
 
     private final String mode;
     private final ObjectMapper objectMapper;
@@ -55,12 +56,13 @@ public class AgvLayout {
 
     @PostConstruct
     public void load() {
-        if (!V2.equals(mode)) {
+        if (!V2.equals(mode) && !V3.equals(mode)) {
             enabled = false;
             log.info("AGV 布局：v1（旧坐标规则，wms.agv.layout={}）", mode);
             return;
         }
-        ClassPathResource res = new ClassPathResource("agv/layout-v2.json");
+        boolean v3 = V3.equals(mode);
+        ClassPathResource res = new ClassPathResource(v3 ? "agv/layout-v3.json" : "agv/layout-v2.json");
         try (InputStream in = res.getInputStream()) {
             JsonNode root = objectMapper.readTree(in);
             width = root.path("width").asInt(18);
@@ -82,18 +84,26 @@ public class AgvLayout {
                 }
             }
             for (JsonNode d : root.path("docks")) {
-                dockWait.put(key(d.path("x").asInt(), d.path("y").asInt()),
-                        new int[]{d.path("waitX").asInt(), d.path("waitY").asInt()});
+                int dx = d.path("x").asInt();
+                int dy = d.path("y").asInt();
+                int wx = d.path("waitX").asInt(dx == 0 ? 1 : 16);
+                int wy = d.path("waitY").asInt(dy);
+                if (!d.has("waitX")) {
+                    wx = dx == 0 ? 1 : 16;
+                }
+                dockWait.put(key(dx, dy), new int[]{wx, wy});
             }
-            for (int x : new int[]{2, 5, 8, 11, 14}) {
-                gates.add(key(x, 1));
-                gates.add(key(x, 9));
+            if (!v3) {
+                for (int x : new int[]{2, 5, 8, 11, 14}) {
+                    gates.add(key(x, 1));
+                    gates.add(key(x, 9));
+                }
+                for (int x : new int[]{2, 8, 14}) {
+                    gates.add(key(x, 11));
+                }
+                gates.add(key(15, 1));
+                gates.add(key(15, 9));
             }
-            for (int x : new int[]{2, 8, 14}) {
-                gates.add(key(x, 11));
-            }
-            gates.add(key(15, 1));
-            gates.add(key(15, 9));
             for (Map.Entry<String, String> e : kinds.entrySet()) {
                 if ("ring".equals(e.getValue())) {
                     ringCells.add(e.getKey());
@@ -106,8 +116,8 @@ public class AgvLayout {
             ringMaxOccupancy = Math.max(1, (int) Math.floor(ringCells.size() * 0.6));
             buildRackBlocks();
             enabled = true;
-            log.info("AGV 布局：v2 加载完成（{}x{}，{} 格，{} 停车位，{} 充电位）",
-                    width, height, kinds.size(), parking.size(), chargers.size());
+            log.info("AGV 布局：{} 加载完成（{}x{}，{} 格，{} 停车位，{} 充电位）",
+                    mode, width, height, kinds.size(), parking.size(), chargers.size());
         } catch (Exception e) {
             throw new IllegalStateException("布局 v2 配置加载失败：" + e.getMessage(), e);
         }
@@ -177,6 +187,9 @@ public class AgvLayout {
         }
         String from = kind(fx, fy);
         String to = kind(tx, ty);
+        if (V3.equals(mode)) {
+            return allowV3(fx, fy, tx, ty, from, to);
+        }
         if ("ring".equals(from) && "ring".equals(to)) {
             String dir = ringDirs.getOrDefault(key(fx, fy), "E");
             switch (dir) {
@@ -199,8 +212,75 @@ public class AgvLayout {
         return true;
     }
 
-    /** 环上车辆数上限（I3 准入控制）。 */
-    public int ringMaxOccupancy() {
+    /** v3：贯通式货架 + 双宽巷道。规则与 tools/gen_layout_v3.py 一一对应。 */
+    private boolean allowV3(int fx, int fy, int tx, int ty, String from, String to) {
+        boolean ringF = "ring".equals(from);
+        boolean ringT = "ring".equals(to);
+        if (ringF && ringT) {
+            if (fy == 0) {
+                return dy0(fy, ty) && tx == fx + 1;
+            }
+            if (fx == width - 1) {
+                return tx == fx && ty == fy + 1;
+            }
+            if (fy == height - 3) {
+                return ty == fy && tx == fx - 1;
+            }
+            if (fx == 0) {
+                return tx == fx && ty == fy - 1;
+            }
+            return false;
+        }
+        if (ringF != ringT) {
+            int ax = ringF ? tx : fx;
+            int ay = ringF ? ty : fy;
+            if ("aisle".equals(ringF ? to : from)) {
+                return ay == 1 || ay == 9;
+            }
+            return true;
+        }
+        if ("dock".equals(from) && "dock_wait".equals(to)) {
+            return true;
+        }
+        if ("dock_wait".equals(from) && "dock".equals(to)) {
+            return true;
+        }
+        if ("dock_wait".equals(from) && "aisle".equals(to)) {
+            return (fx == 1 && tx == 2) || (fx == 16 && tx == 11);
+        }
+        if ("aisle".equals(from) && "dock_wait".equals(to)) {
+            return (fx == 2 && tx == 1) || (fx == 11 && tx == 16);
+        }
+        if ("dock_wait".equals(from) && "lane".equals(to)) {
+            return fx == 16 && tx == 15;
+        }
+        if ("lane".equals(from) && "dock_wait".equals(to)) {
+            return fx == 15 && tx == 16;
+        }
+        if ("corridor".equals(from) && "corridor".equals(to)) {
+            return ty == fy && tx == fx + 1;
+        }
+        if ("rack".equals(from) && "rack".equals(to)) {
+            return ty == fy && tx == fx + 1;
+        }
+        if (("parking".equals(from) || "charger".equals(from))
+                && ("parking".equals(to) || "charger".equals(to))) {
+            return tx == fx;
+        }
+        if ("corridor".equals(from) && "lane".equals(to)) {
+            return true;
+        }
+        if ("lane".equals(from) && "corridor".equals(to)) {
+            return true;
+        }
+        return true;
+    }
+
+    private boolean dy0(int fy, int ty) {
+        return ty == fy;
+    }
+
+    /** 环上车辆数上限（I3 准入控制）。 */    public int ringMaxOccupancy() {
         return ringMaxOccupancy;
     }
 

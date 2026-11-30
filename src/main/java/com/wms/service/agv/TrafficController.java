@@ -62,6 +62,10 @@ public class TrafficController {
         if (!layout.enabled()) {
             return Verdict.ALLOW;
         }
+        if (AgvLayout.V3.equals(layout.mode())) {
+            // v3 双宽巷道 + 贯通块：车道由路径层区分，资源冲突交给引擎的双格预留与破环兜底
+            return Verdict.ALLOW;
+        }
         boolean fromAisle = layout.isAisle(fx, fy);
         boolean toAisle = layout.isAisle(tx, ty);
 

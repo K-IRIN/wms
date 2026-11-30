@@ -102,6 +102,7 @@ public final class AgvPathPlanner {
         }
         String startKey = cellKey(sx, sy);
         String goalKey = cellKey(tx, ty);
+        boolean v3 = AgvLayout.V3.equals(layout.mode());
         Map<String, int[]> parent = new HashMap<>();
         Set<String> seen = new HashSet<>();
         ArrayDeque<int[]> queue = new ArrayDeque<>();
@@ -125,7 +126,7 @@ public final class AgvPathPlanner {
                 boolean transitOnly = (layout.isParking(nx, ny) || layout.isCharger(nx, ny))
                         && !isGoal && !isStart;
                 if (transitOnly || (!isGoal && (!layout.traversable(nx, ny)
-                        || (layout.isRack(nx, ny) && !sameGoalBlock)))) {
+                        || (layout.isRack(nx, ny) && !sameGoalBlock && !v3)))) {
                     continue;
                 }
                 String key = cellKey(nx, ny);
