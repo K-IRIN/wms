@@ -42,6 +42,11 @@ public class AgvLayout {
     private final List<int[]> chargers = new ArrayList<>();
     private final Map<String, int[]> dockWait = new HashMap<>();
     private final Set<String> gates = new HashSet<>();
+    private final Set<String> ringCells = new HashSet<>();
+    private final Map<Integer, Set<String>> aisleCells = new HashMap<>();
+    private final Map<String, Integer> rackBlock = new HashMap<>();
+    private final Map<Integer, Set<String>> rackBlockCells = new HashMap<>();
+    private int ringMaxOccupancy;
 
     public AgvLayout(@Value("${wms.agv.layout:v1}") String mode, ObjectMapper objectMapper) {
         this.mode = mode == null ? V1 : mode.trim().toLowerCase();
@@ -89,6 +94,17 @@ public class AgvLayout {
             }
             gates.add(key(15, 1));
             gates.add(key(15, 9));
+            for (Map.Entry<String, String> e : kinds.entrySet()) {
+                if ("ring".equals(e.getValue())) {
+                    ringCells.add(e.getKey());
+                } else if ("aisle".equals(e.getValue())) {
+                    String[] xy = e.getKey().split(",");
+                    aisleCells.computeIfAbsent(Integer.parseInt(xy[0]), k -> new HashSet<>())
+                            .add(e.getKey());
+                }
+            }
+            ringMaxOccupancy = Math.max(1, (int) Math.floor(ringCells.size() * 0.6));
+            buildRackBlocks();
             enabled = true;
             log.info("AGV 布局：v2 加载完成（{}x{}，{} 格，{} 停车位，{} 充电位）",
                     width, height, kinds.size(), parking.size(), chargers.size());
@@ -181,6 +197,101 @@ public class AgvLayout {
             return gates.contains(gate);
         }
         return true;
+    }
+
+    /** 环上车辆数上限（I3 准入控制）。 */
+    public int ringMaxOccupancy() {
+        return ringMaxOccupancy;
+    }
+
+    /** 环格总数（54）。 */
+    public int ringSize() {
+        return ringCells.size();
+    }
+
+    public boolean isRing(int x, int y) {
+        return ringCells.contains(key(x, y));
+    }
+
+    public boolean isAisle(int x, int y) {
+        return "aisle".equals(kind(x, y));
+    }
+
+    /** 巷道编号即所在列；非巷道返回 -1。 */
+    public int aisleId(int x, int y) {
+        return isAisle(x, y) ? x : -1;
+    }
+
+    /** 某条巷道的全部格子（用于 I2 整链预留/断言）。 */
+    public Set<String> aisleCells(int id) {
+        return Collections.unmodifiableSet(aisleCells.getOrDefault(id, Collections.emptySet()));
+    }
+
+    /**
+     * 货架块 = 同类货架格的连通块（当前布局是 4 块 2×3）。块内是死端房间，
+     * 只允许一台车进入，避免两台车在房间里互堵。
+     */
+    private void buildRackBlocks() {
+        Set<String> seen = new HashSet<>();
+        int block = 0;
+        for (Map.Entry<String, String> e : kinds.entrySet()) {
+            if (!"rack".equals(e.getValue()) || seen.contains(e.getKey())) {
+                continue;
+            }
+            Set<String> comp = new HashSet<>();
+            java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+            queue.add(e.getKey());
+            seen.add(e.getKey());
+            while (!queue.isEmpty()) {
+                String cur = queue.poll();
+                comp.add(cur);
+                String[] p = cur.split(",");
+                int x = Integer.parseInt(p[0]);
+                int y = Integer.parseInt(p[1]);
+                for (int[] d : new int[][]{{1, 0}, {-1, 0}, {0, 1}, {0, -1}}) {
+                    String nk = key(x + d[0], y + d[1]);
+                    if ("rack".equals(kinds.get(nk)) && seen.add(nk)) {
+                        queue.add(nk);
+                    }
+                }
+            }
+            for (String c : comp) {
+                rackBlock.put(c, block);
+            }
+            rackBlockCells.put(block, comp);
+            block++;
+        }
+    }
+
+    /** 可通行格：环/巷道/月台/等待位/货架/停车/充电；"road" 只是视觉填充，不参与路径。 */
+    public boolean traversable(int x, int y) {
+        if (!inBounds(x, y)) {
+            return false;
+        }
+        return !"road".equals(kind(x, y));
+    }
+
+    /** 货架块编号；非货架返回 -1。 */
+    public int rackBlockId(int x, int y) {
+        Integer id = rackBlock.get(key(x, y));
+        return id == null ? -1 : id;
+    }
+
+    public int rackBlockCount() {
+        return rackBlockCells.size();
+    }
+
+    public boolean isRack(int x, int y) {
+        return "rack".equals(kind(x, y));
+    }
+
+    public Set<String> ringCells() {
+        return Collections.unmodifiableSet(ringCells);
+    }
+
+    /** 只读快照：key="x,y" -> kind（测试/断言用）。 */
+    public Map<String, String> kinds() {
+        return Collections.unmodifiableMap(kinds);
     }
 
     /** 前端地图渲染用：全部格子（含类型与环方向）。 */

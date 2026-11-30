@@ -116,6 +116,18 @@ public final class AgvPathPlanner {
                 if (!layout.allow(cur[0], cur[1], nx, ny)) {
                     continue;
                 }
+                // 视觉填充格（road）不作通道；货架格只允许进入“目标所在货架块”；
+                // 停车/充电位只在作为起点或终点时使用（1 宽双向排，穿行会车必堵）
+                boolean isGoal = nx == tx && ny == ty;
+                boolean isStart = nx == sx && ny == sy;
+                boolean sameGoalBlock = layout.isRack(nx, ny)
+                        && layout.rackBlockId(nx, ny) == layout.rackBlockId(tx, ty);
+                boolean transitOnly = (layout.isParking(nx, ny) || layout.isCharger(nx, ny))
+                        && !isGoal && !isStart;
+                if (transitOnly || (!isGoal && (!layout.traversable(nx, ny)
+                        || (layout.isRack(nx, ny) && !sameGoalBlock)))) {
+                    continue;
+                }
                 String key = cellKey(nx, ny);
                 if (seen.contains(key) || grid.isBlocked(nx, ny)) {
                     continue;

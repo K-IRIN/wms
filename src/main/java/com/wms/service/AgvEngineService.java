@@ -14,6 +14,7 @@ import com.wms.service.agv.AgvPublisher;
 import com.wms.service.agv.AgvReservationTable;
 import com.wms.service.agv.AgvTaskLifecycle;
 import com.wms.service.agv.PathRegistry;
+import com.wms.service.agv.TrafficController;
 import com.wms.websocket.AgvWebSocketHandler;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -147,6 +148,7 @@ public class AgvEngineService {
     private final PathRegistry pathRegistry;
     /** M2：布局 v2 拓扑（wms.agv.layout=v1 时 enabled=false，走旧规则） */
     private final AgvLayout layout;
+    private final TrafficController traffic;
 
     /** 全局开关：false 时引擎休眠、不生成任务，系统表现与 v1.0 一致 */
     @Value("${agv.enabled:true}")
@@ -253,6 +255,7 @@ public class AgvEngineService {
             chargingTick();
             autoChargeTick();
             assignPendingTasks();
+            refreshRingOccupancy();
             progressRunningTasks();
             waitingTickSum.addAndGet(waitingSince.size());
         } catch (Exception e) {
@@ -263,8 +266,23 @@ public class AgvEngineService {
         }
     }
 
-    private void recordTickDuration(long millis) {
-        tickDurations.addLast(millis);
+    /** I3：统计当前在环上的车数，交给交通控制器做准入判定。 */
+    private void refreshRingOccupancy() {
+        if (!layout.enabled()) {
+            traffic.beginTick(0);
+            return;
+        }
+        int onRing = 0;
+        for (WmsAgvDevice d : deviceService.list()) {
+            if (d.getStatus() != null && d.getStatus() == AGV_RUNNING
+                    && layout.isRing(d.getPosX(), d.getPosY())) {
+                onRing++;
+            }
+        }
+        traffic.beginTick(onRing);
+    }
+
+    private void recordTickDuration(long millis) {        tickDurations.addLast(millis);
         while (tickDurations.size() > 3600) {
             tickDurations.pollFirst();
         }
@@ -284,6 +302,8 @@ public class AgvEngineService {
         map.put("assignStrategy", strategyCode);
         map.put("assignStrategyLabel", strategyLabel(strategyCode));
         map.put("deadlockCount", deadlockCount.get());
+        map.put("deadlockBreaks", deadlockCount.get());
+        map.put("traffic", traffic.metrics());
         map.put("congestionCount", congestionCount.get());
         map.put("reservationCells", reservations.size());
         map.put("waitingAgvs", waitingSince.size());
@@ -584,29 +604,68 @@ public class AgvEngineService {
             if (agv == null || agv.getStatus() == null || agv.getStatus() != AGV_IDLE) {
                 continue;
             }
-            if (agv.getHomeX() == null || agv.getHomeY() == null) {
+            if (agv.getPosX() == null || agv.getPosY() == null) {
                 continue;
             }
-            if (agv.getPosX() == agv.getHomeX() && agv.getPosY() == agv.getHomeY()) {
+            int[] target = idleTarget(agv);
+            if (target == null || (agv.getPosX() == target[0] && agv.getPosY() == target[1])) {
                 continue;
             }
-            int[] step = oneFreeStep(agv, agv.getHomeX(), agv.getHomeY());
-            if (step == null) {
+            if (cellOwner.getOrDefault(cellKey(agv.getPosX(), agv.getPosY()), agv.getId()) != agv.getId()) {
                 continue;
             }
-            String oldKey = cellKey(agv.getPosX(), agv.getPosY());
-            Long owner = cellOwner.get(oldKey);
+            List<int[]> path = AgvPathPlanner.findPath(gridView, layout,
+                    agv.getPosX(), agv.getPosY(), target[0], target[1]);
+            if (path == null || path.isEmpty()) {
+                continue;
+            }
+            int[] step = path.get(0);
+            if (!layout.allow(agv.getPosX(), agv.getPosY(), step[0], step[1])) {
+                continue;
+            }
+            String key = cellKey(step[0], step[1]);
+            Long owner = cellOwner.get(key);
             if (owner != null && !owner.equals(agv.getId())) {
                 continue;
             }
-            cellOwner.remove(oldKey);
+            if (traffic.admit(agv.getId(), agv.getPosX(), agv.getPosY(), step[0], step[1])
+                    != TrafficController.Verdict.ALLOW) {
+                continue;
+            }
+            cellOwner.remove(cellKey(agv.getPosX(), agv.getPosY()));
             agv.setPosX(step[0]);
             agv.setPosY(step[1]);
-            cellOwner.put(cellKey(step[0], step[1]), agv.getId());
+            cellOwner.put(key, agv.getId());
             clearPath(agv.getId());
             deviceService.updateById(agv);
             pushAgv(agv);
         }
+    }
+
+    /** 空闲车归位目标：首选自己的待命位，被占则找最近的空停车位。 */
+    private int[] idleTarget(WmsAgvDevice agv) {
+        if (agv.getHomeX() != null && agv.getHomeY() != null
+                && !occupiedByOther(agv, agv.getHomeX(), agv.getHomeY())) {
+            return new int[]{agv.getHomeX(), agv.getHomeY()};
+        }
+        int[] best = null;
+        int bestDist = Integer.MAX_VALUE;
+        for (int[] p : layout.parkingCells()) {
+            if (occupiedByOther(agv, p[0], p[1])) {
+                continue;
+            }
+            int d = Math.abs(p[0] - agv.getPosX()) + Math.abs(p[1] - agv.getPosY());
+            if (d < bestDist) {
+                bestDist = d;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    private boolean occupiedByOther(WmsAgvDevice agv, int x, int y) {
+        Long owner = cellOwner.get(cellKey(x, y));
+        return owner != null && !owner.equals(agv.getId());
     }
 
     /** 用当前车辆位置、待命位与库位坐标构建网格快照（阶段 9） */
@@ -707,6 +766,8 @@ public class AgvEngineService {
                            Map<Long, Long> waitGraph) {
         if (agv.getPosX() == tx && agv.getPosY() == ty) {
             clearWaiting(agv.getId());
+            // 已在目标格停稳：释放货架块，块内不再移动，锁不应长期占用
+            traffic.releaseBlock(agv.getId());
             return 0;
         }
         // 电量归零禁行：不再移动，等待回收/充电（阶段 3.2）
@@ -736,6 +797,17 @@ public class AgvEngineService {
             if (layout.enabled() && !layout.allow(agv.getPosX(), agv.getPosY(), next[0], next[1])) {
                 // 布局 v2：路径与拓扑不一致（缓存路径跨版本/旧规则），丢弃后下一 tick 重算
                 clearPath(agv.getId());
+                break;
+            }
+            TrafficController.Verdict verdict = traffic.admit(agv.getId(),
+                    agv.getPosX(), agv.getPosY(), next[0], next[1]);
+            if (verdict != TrafficController.Verdict.ALLOW) {
+                String why = verdict == TrafficController.Verdict.WAIT_AISLE
+                        ? "巷道被占用，在入口外等待"
+                        : verdict == TrafficController.Verdict.WAIT_BLOCK
+                        ? "货架块内有车作业，在块外等待"
+                        : "环上车辆已达准入上限，等待上环";
+                markWaiting(agv, task, null, why);
                 break;
             }
             if (isBlocked(key)) {
@@ -1869,6 +1941,7 @@ public class AgvEngineService {
         }
         pathRegistry.clearAll();
         reservations.clear();
+        traffic.releaseAll();
         lastDir.clear();
         deadlockCount.set(0);
         congestionCount.set(0);
@@ -1964,6 +2037,7 @@ public class AgvEngineService {
     private void recycleTask(WmsAgvTask task, WmsAgvDevice agv, String reason) {
         lifecycle.recycleTask(task, agv, reason);
         moveAcc.remove(agv.getId());
+        traffic.release(agv.getId());
         // 生命周期只清路径队列；这里补释放顶点预约与上一方向，避免回收后残留预约
         clearPath(agv.getId());
         clearWaiting(agv.getId());
@@ -1979,6 +2053,7 @@ public class AgvEngineService {
     private void recycleTask(WmsAgvTask task, WmsAgvDevice agv, String reason, Long avoidAgvId) {
         lifecycle.recycleTask(task, agv, reason, avoidAgvId);
         moveAcc.remove(agv.getId());
+        traffic.release(agv.getId());
         clearPath(agv.getId());
         clearWaiting(agv.getId());
     }
