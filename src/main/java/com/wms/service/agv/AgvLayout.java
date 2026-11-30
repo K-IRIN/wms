@@ -212,60 +212,62 @@ public class AgvLayout {
         return true;
     }
 
-    /** v3：贯通式货架 + 双宽巷道。规则与 tools/gen_layout_v3.py 一一对应。 */
+    /** v3.2：贯通式货架 + 双宽巷道 + 月台独立匝道（规则与 tools/gen_layout_v3.py 一致）。 */
     private boolean allowV3(int fx, int fy, int tx, int ty, String from, String to) {
         boolean ringF = "ring".equals(from);
         boolean ringT = "ring".equals(to);
         if (ringF && ringT) {
-            if (fy == 0) {
-                return dy0(fy, ty) && tx == fx + 1;
+            if (fy == 0 && fx < width - 1) {
+                return ty == fy && tx == fx + 1;
             }
-            if (fx == width - 1) {
+            if (fx == width - 1 && fy < 10) {
                 return tx == fx && ty == fy + 1;
             }
-            if (fy == height - 3) {
+            if (fy == 10 && fx > 0) {
                 return ty == fy && tx == fx - 1;
             }
-            if (fx == 0) {
+            if (fx == 0 && fy > 0) {
                 return tx == fx && ty == fy - 1;
             }
             return false;
         }
-        if (ringF != ringT) {
-            int ax = ringF ? tx : fx;
-            int ay = ringF ? ty : fy;
-            if ("aisle".equals(ringF ? to : from)) {
-                return ay == 1 || ay == 9;
-            }
+        boolean laneLikeF = "lane".equals(from) || "dock".equals(from) || "dock_wait".equals(from);
+        boolean laneLikeT = "lane".equals(to) || "dock".equals(to) || "dock_wait".equals(to);
+        if (ringF && laneLikeT) {
+            return tx == fx && ((fy == 0 && ty == 1) || (fy == 10 && ty == 9) || (fy == 10 && ty == 11));
+        }
+        if (laneLikeF && ringT) {
+            return fx == tx && ((fy == 1 && ty == 0) || (fy == 9 && ty == 10) || (fy == 11 && ty == 10));
+        }
+        if (laneLikeF && laneLikeT) {
             return true;
         }
-        if ("dock".equals(from) && "dock_wait".equals(to)) {
-            return true;
-        }
-        if ("dock_wait".equals(from) && "dock".equals(to)) {
-            return true;
-        }
-        if ("dock_wait".equals(from) && "aisle".equals(to)) {
+        if (laneLikeF && "aisle".equals(to)) {
             return (fx == 1 && tx == 2) || (fx == 16 && tx == 11);
         }
-        if ("aisle".equals(from) && "dock_wait".equals(to)) {
+        if ("aisle".equals(from) && laneLikeT) {
             return (fx == 2 && tx == 1) || (fx == 11 && tx == 16);
         }
-        if ("dock_wait".equals(from) && "lane".equals(to)) {
-            return fx == 16 && tx == 15;
+        if ("aisle".equals(from) && "aisle".equals(to)) {
+            return true;
         }
-        if ("lane".equals(from) && "dock_wait".equals(to)) {
-            return fx == 15 && tx == 16;
+        if ("aisle".equals(from) && "rack".equals(to)) {
+            return true;
         }
-        if ("corridor".equals(from) && "corridor".equals(to)) {
-            return ty == fy && tx == fx + 1;
+        if ("rack".equals(from) && "aisle".equals(to)) {
+            return true;
         }
         if ("rack".equals(from) && "rack".equals(to)) {
             return ty == fy && tx == fx + 1;
         }
-        if (("parking".equals(from) || "charger".equals(from))
-                && ("parking".equals(to) || "charger".equals(to))) {
-            return tx == fx;
+        if ("rack".equals(from) && "corridor".equals(to)) {
+            return true;
+        }
+        if ("corridor".equals(from) && "rack".equals(to)) {
+            return true;
+        }
+        if ("corridor".equals(from) && "corridor".equals(to)) {
+            return ty == fy && tx == fx + 1;
         }
         if ("corridor".equals(from) && "lane".equals(to)) {
             return true;
@@ -273,11 +275,17 @@ public class AgvLayout {
         if ("lane".equals(from) && "corridor".equals(to)) {
             return true;
         }
-        return true;
-    }
-
-    private boolean dy0(int fy, int ty) {
-        return ty == fy;
+        if (("parking".equals(from) || "charger".equals(from))
+                && ("parking".equals(to) || "charger".equals(to))) {
+            return tx == fx;
+        }
+        if (ringF && ("parking".equals(to) || "charger".equals(to))) {
+            return tx == fx && fy == 10 && ty == 11;
+        }
+        if (("parking".equals(from) || "charger".equals(from)) && ringT) {
+            return fx == tx && fy == 11 && ty == 10;
+        }
+        return false;
     }
 
     /** 环上车辆数上限（I3 准入控制）。 */    public int ringMaxOccupancy() {

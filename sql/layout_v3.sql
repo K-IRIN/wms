@@ -2,14 +2,14 @@
 -- 只改坐标，不改表结构、不改编码；执行前请备份 wms_location
 SET NAMES utf8mb4;
 START TRANSACTION;
-UPDATE wms_location SET pos_x=0, pos_y=1 WHERE location_code='A01-DOCK';
-UPDATE wms_location SET pos_x=0, pos_y=3 WHERE location_code='A01-DOCK-N';
-UPDATE wms_location SET pos_x=0, pos_y=5 WHERE location_code='A01-DOCK-W3';
-UPDATE wms_location SET pos_x=0, pos_y=7 WHERE location_code='A01-DOCK-W4';
-UPDATE wms_location SET pos_x=17, pos_y=1 WHERE location_code='A01-DOCK-OUT';
-UPDATE wms_location SET pos_x=17, pos_y=3 WHERE location_code='A01-DOCK-NOUT';
-UPDATE wms_location SET pos_x=17, pos_y=5 WHERE location_code='A01-DOCK-E3';
-UPDATE wms_location SET pos_x=17, pos_y=7 WHERE location_code='A01-DOCK-E4';
+UPDATE wms_location SET pos_x=1, pos_y=1 WHERE location_code='A01-DOCK';
+UPDATE wms_location SET pos_x=1, pos_y=3 WHERE location_code='A01-DOCK-N';
+UPDATE wms_location SET pos_x=1, pos_y=5 WHERE location_code='A01-DOCK-W3';
+UPDATE wms_location SET pos_x=1, pos_y=7 WHERE location_code='A01-DOCK-W4';
+UPDATE wms_location SET pos_x=16, pos_y=1 WHERE location_code='A01-DOCK-OUT';
+UPDATE wms_location SET pos_x=16, pos_y=3 WHERE location_code='A01-DOCK-NOUT';
+UPDATE wms_location SET pos_x=16, pos_y=5 WHERE location_code='A01-DOCK-E3';
+UPDATE wms_location SET pos_x=16, pos_y=7 WHERE location_code='A01-DOCK-E4';
 UPDATE wms_location SET pos_x=4, pos_y=2 WHERE location_code='A02-02-01';
 UPDATE wms_location SET pos_x=5, pos_y=2 WHERE location_code='A02-02-02';
 UPDATE wms_location SET pos_x=8, pos_y=2 WHERE location_code='A02-02-03';
