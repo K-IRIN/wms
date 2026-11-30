@@ -7,6 +7,7 @@ import com.wms.entity.WmsAgvLog;
 import com.wms.entity.WmsAgvTask;
 import com.wms.entity.WmsLocation;
 import com.wms.service.agv.AgvAssigner;
+import com.wms.service.agv.AgvDispatchPolicy;
 import com.wms.service.agv.AgvGridView;
 import com.wms.service.agv.AgvLayout;
 import com.wms.service.agv.AgvPathPlanner;
@@ -128,6 +129,10 @@ public class AgvEngineService {
      * 取 4：一台作业、三台在走廊排队；实测降到 2 反而让 48 单对照的 nearest 从 44 掉到 38。
      */
     private static final int MAX_ACTIVE_PER_DOCK = 4;
+    /** M4：每个取货格单 tick 最多放行几台（比在途上限更严，削峰用） */
+    private static final int DISPATCH_PER_DOCK = 4;
+    /** M4：单 tick 全局最多放行几台，避免 24 车同时离场扑门 */
+    private static final int DISPATCH_PER_TICK = 24;
     /** 拥塞判定阈值（tick）：车辆连续等待超过该值且不属于装载位排队，判为拥塞 */
     private static final int CONGESTION_WAIT_TICKS = 20;
     /** 单 tick 最多处理的拥塞车辆数，避免一次回收一大片任务 */
@@ -230,6 +235,8 @@ public class AgvEngineService {
     private final Map<Long, long[]> taskProgress = new java.util.concurrent.ConcurrentHashMap<>();
     /** taskId -> 被停滞看门狗回收的次数；连续两次以上则强制换车，不再回落到"唯一可选"的那台 */
     private final Map<Long, Integer> stallRecycles = new java.util.concurrent.ConcurrentHashMap<>();
+    /** M4：上一 tick 被投放节流留下的待分配任务数（观测用） */
+    private volatile int dispatchDeferred;
     /** 最近 tick 耗时（毫秒），最多保留 3600 个（1 小时） */
     private final ConcurrentLinkedDeque<Long> tickDurations = new ConcurrentLinkedDeque<>();
 
@@ -307,6 +314,9 @@ public class AgvEngineService {
         map.put("congestionCount", congestionCount.get());
         map.put("reservationCells", reservations.size());
         map.put("waitingAgvs", waitingSince.size());
+        map.put("dispatchDeferred", dispatchDeferred);
+        map.put("dispatchPerDock", DISPATCH_PER_DOCK);
+        map.put("dispatchPerTick", DISPATCH_PER_TICK);
         map.put("avgWaitAgvsPerTick", tickSeq.get() == 0 ? 0
                 : Math.round(waitingTickSum.get() * 100.0 / tickSeq.get()) / 100.0);
         map.put("publisher", publisher.stats());
@@ -340,6 +350,24 @@ public class AgvEngineService {
             int[] from = resolvePos(t.getFromLocationId());
             return dockLoad.getOrDefault(cellKey(from[0], from[1]), 0) >= MAX_ACTIVE_PER_DOCK;
         });
+        if (pending.isEmpty()) {
+            return;
+        }
+        // M4：投放节流——每门在途更严（2 台）、单 tick 全局放行上限，避免 24 车同时扑门
+        List<AgvDispatchPolicy.Candidate> candidates = new ArrayList<>(pending.size());
+        LocalDateTime now = LocalDateTime.now();
+        for (WmsAgvTask t : pending) {
+            int[] from = resolvePos(t.getFromLocationId());
+            String key = cellKey(from[0], from[1]);
+            long waited = t.getCreateTime() == null ? 0
+                    : java.time.Duration.between(t.getCreateTime(), now).getSeconds();
+            candidates.add(new AgvDispatchPolicy.Candidate(t.getId(), key,
+                    t.getPriority() == null ? 0 : t.getPriority(), waited));
+        }
+        Set<Long> allowed = new HashSet<>(AgvDispatchPolicy.select(candidates, dockLoad,
+                DISPATCH_PER_DOCK, DISPATCH_PER_TICK));
+        dispatchDeferred = pending.size() - allowed.size();
+        pending.removeIf(t -> !allowed.contains(t.getId()));
         if (pending.isEmpty()) {
             return;
         }
