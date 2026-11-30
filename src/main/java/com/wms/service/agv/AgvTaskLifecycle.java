@@ -46,7 +46,8 @@ import static com.wms.service.AgvEngineService.TASK_TRANSITIONS;
 public class AgvTaskLifecycle {
 
     /** 任务回收后的冷却时长（毫秒），修 D4：同一任务不会立刻被派回同一台车 */
-    public static final long RECYCLE_COOLDOWN_MS = 5_000L;
+    /** 回收冷却：同一任务归还后 20 秒内不再派给同一台车，避免“退回-重派同一车-再卡住”的循环 */
+    public static final long RECYCLE_COOLDOWN_MS = 20_000L;
 
     private final WmsAgvTaskService taskService;
     private final WmsAgvDeviceService deviceService;

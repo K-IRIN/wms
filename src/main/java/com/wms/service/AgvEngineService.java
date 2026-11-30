@@ -6,9 +6,11 @@ import com.wms.entity.WmsAgvDevice;
 import com.wms.entity.WmsAgvLog;
 import com.wms.entity.WmsAgvTask;
 import com.wms.entity.WmsLocation;
+import com.wms.service.agv.AgvAssigner;
 import com.wms.service.agv.AgvGridView;
 import com.wms.service.agv.AgvPathPlanner;
 import com.wms.service.agv.AgvPublisher;
+import com.wms.service.agv.AgvReservationTable;
 import com.wms.service.agv.AgvTaskLifecycle;
 import com.wms.service.agv.PathRegistry;
 import com.wms.websocket.AgvWebSocketHandler;
@@ -118,6 +120,18 @@ public class AgvEngineService {
     private static final int PUSH_MAX_DEPTH = 12;
     /** 单个 tick 内最多允许几次让行推挤，防止"推一下又挡上"的乒乓死循环 */
     private static final int MAX_YIELD_PER_TICK = 2;
+    /** 同一个装载格允许同时在途（已派单未完成）的车辆上限：港口吞吐控制，避免单宽走廊排队顶死 */
+    /**
+     * 每个装载位同时允许的在途任务数（阶段 9.6d 调参）。
+     * 取 4：一台作业、三台在走廊排队；实测降到 2 反而让 48 单对照的 nearest 从 44 掉到 38。
+     */
+    private static final int MAX_ACTIVE_PER_DOCK = 4;
+    /** 拥塞判定阈值（tick）：车辆连续等待超过该值且不属于装载位排队，判为拥塞 */
+    private static final int CONGESTION_WAIT_TICKS = 20;
+    /** 单 tick 最多处理的拥塞车辆数，避免一次回收一大片任务 */
+    private static final int MAX_CONGESTION_PER_TICK = 1;
+    /** 四邻接方向（脱困/让行用） */
+    private static final int[][] DIRS4 = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
 
     private final WmsAgvDeviceService deviceService;
     private final WmsAgvTaskService taskService;
@@ -153,6 +167,8 @@ public class AgvEngineService {
     public static final String STRATEGY_NEAREST = "nearest";
     /** 策略编码：就近 + 负载惩罚 */
     public static final String STRATEGY_NEAREST_LOAD = "nearest-load";
+    /** 策略编码：BFS 真实距离 + 匈牙利批量匹配 + A*预约寻路（阶段 9.6） */
+    public static final String STRATEGY_BATCH = "batch";
 
     /** 移动累计器：AGV-ID → 已累计的可移动格数（支持 0.8 格/秒这类小速度） */
     private final Map<Long, Double> moveAcc = new ConcurrentHashMap<>();
@@ -176,6 +192,37 @@ public class AgvEngineService {
 
     /** 本 tick 使用的网格快照（阶段 9：寻路不再回查数据库） */
     private volatile AgvGridView gridView = AgvGridView.of(0, 0, Set.of(), Set.of());
+    /** 顶点预约表：A* 规划后按到达 tick 预约格子（阶段 9.6c） */
+    private final AgvReservationTable reservations = new AgvReservationTable();
+    /** 上一 tick 的移动方向：AGV-ID → 0右/1左/2下/3上，用于“拐弯只走一格” */
+    private final Map<Long, Integer> lastDir = new ConcurrentHashMap<>();
+    /** 死锁解除次数（指标用） */
+    private final java.util.concurrent.atomic.AtomicLong deadlockCount = new java.util.concurrent.atomic.AtomicLong();
+    /** 拥塞让行次数（指标用，与死锁分开统计，阶段 9.6d） */
+    private final java.util.concurrent.atomic.AtomicLong congestionCount = new java.util.concurrent.atomic.AtomicLong();
+    /** 连续等待 tick 数：AGV-ID → 已连续等待的 tick 数，用于拥塞判定（阶段 9.6d） */
+    private final Map<Long, Integer> waitTicksByAgv = new ConcurrentHashMap<>();
+    /** 本 tick 因装载位门禁排队的 AGV，属于受控排队，不计入拥塞 */
+    private final Set<Long> dockQueueWaiters = ConcurrentHashMap.newKeySet();
+    /**
+     * 本 tick 内“受保护的车道格”：在用装载位的进出车道。
+     * 推挤时不允许把任何车辆停到这些格子上，否则取完货的车出不了装载位（阶段 9.6d）。
+     */
+    private final Set<String> dockLaneCells = ConcurrentHashMap.newKeySet();
+    /** 累计等待 tick 数（指标用：每 tick 统计正在等待的车数） */
+    private final java.util.concurrent.atomic.AtomicLong waitingTickSum = new java.util.concurrent.atomic.AtomicLong();
+    /** tick 序号（预约表按到达 tick 比较，阶段 9.6c） */
+    private final java.util.concurrent.atomic.AtomicLong tickSeq = new java.util.concurrent.atomic.AtomicLong();
+
+    /** 阶段 9.6c 预约表 A* 开关：默认关闭（24 车压力下会互相预留造成活锁），-Dwms.agv.reservation=true 可启用 */
+    @org.springframework.beans.factory.annotation.Value("${wms.agv.reservation:false}")
+    private boolean reservationEnabled;
+
+    /** 停滞看门狗阈值（tick）：任务状态与车辆位置连续不变超过该值即回收 */
+    private static final int STALL_TICKS = 120;
+
+    /** taskId -> [status, posX, posY, 连续未变化 tick 数] */
+    private final Map<Long, long[]> taskProgress = new java.util.concurrent.ConcurrentHashMap<>();
     /** 最近 tick 耗时（毫秒），最多保留 3600 个（1 小时） */
     private final ConcurrentLinkedDeque<Long> tickDurations = new ConcurrentLinkedDeque<>();
 
@@ -191,14 +238,18 @@ public class AgvEngineService {
             return;
         }
         long begin = System.nanoTime();
+        tickSeq.incrementAndGet();
         try {
             refreshLocationCache();
             expireBlocks();
             waitingThisTick.clear();
+            dockQueueWaiters.clear();
+            dockLaneCells.clear();
             chargingTick();
             autoChargeTick();
             assignPendingTasks();
             progressRunningTasks();
+            waitingTickSum.addAndGet(waitingSince.size());
         } catch (Exception e) {
             // 引擎异常不能影响主系统，记日志即可
             log.error("AGV 调度引擎异常：{}", e.getMessage(), e);
@@ -225,6 +276,14 @@ public class AgvEngineService {
         map.put("tickP99Ms", percentile(values, 99));
         map.put("tickMaxMs", values.length == 0 ? 0 : values[values.length - 1]);
         map.put("lastTickMs", values.length == 0 ? 0 : values[values.length - 1]);
+        map.put("assignStrategy", strategyCode);
+        map.put("assignStrategyLabel", strategyLabel(strategyCode));
+        map.put("deadlockCount", deadlockCount.get());
+        map.put("congestionCount", congestionCount.get());
+        map.put("reservationCells", reservations.size());
+        map.put("waitingAgvs", waitingSince.size());
+        map.put("avgWaitAgvsPerTick", tickSeq.get() == 0 ? 0
+                : Math.round(waitingTickSum.get() * 100.0 / tickSeq.get()) / 100.0);
         map.put("publisher", publisher.stats());
         return map;
     }
@@ -249,6 +308,16 @@ public class AgvEngineService {
         if (pending.isEmpty()) {
             return;
         }
+        // 装载格吞吐控制：同一个取货格在途车辆过多时，单宽走廊的排队会顶死出口，
+        // 先把多出来的任务留在待分配，等在途车辆完成后再放行（任务不丢、不取消）。
+        Map<String, Integer> dockLoad = activeDockLoad();
+        pending.removeIf(t -> {
+            int[] from = resolvePos(t.getFromLocationId());
+            return dockLoad.getOrDefault(cellKey(from[0], from[1]), 0) >= MAX_ACTIVE_PER_DOCK;
+        });
+        if (pending.isEmpty()) {
+            return;
+        }
         List<WmsAgvDevice> idleAgvs = deviceService.lambdaQuery()
                 .eq(WmsAgvDevice::getEnabled, 1)
                 .eq(WmsAgvDevice::getStatus, AGV_IDLE)
@@ -256,6 +325,10 @@ public class AgvEngineService {
                 .list();
         // 各车累计完成单数：负载惩罚策略要用（阶段 5.3）
         Map<Long, Long> loadMap = completedLoadMap();
+        if (STRATEGY_BATCH.equals(strategyCode)) {
+            assignBatch(pending, idleAgvs, loadMap, dockLoad);
+            return;
+        }
         for (WmsAgvTask task : pending) {
             if (idleAgvs.isEmpty()) {
                 return;
@@ -265,6 +338,10 @@ public class AgvEngineService {
                 continue;
             }
             int[] from = resolvePos(task.getFromLocationId());
+            String dockKey = cellKey(from[0], from[1]);
+            if (dockLoad.getOrDefault(dockKey, 0) >= MAX_ACTIVE_PER_DOCK) {
+                continue;
+            }
             // 距离取货点曼哈顿距离最近的 AGV 优先；近+负载惩罚策略额外叠加负载分（阶段 5.3）
             // 刚在这单上出过问题的车尽量避开（修 D4）
             Long avoidId = lifecycle.avoidAgv(task.getId());
@@ -282,31 +359,129 @@ public class AgvEngineService {
                 return;
             }
             // P1-2：只在任务仍是"待分配"时抢占成功，避免与手动派单/取消并发时重复派单
-            int claimed = taskService.getBaseMapper().update(null, Wrappers.<WmsAgvTask>lambdaUpdate()
-                    .eq(WmsAgvTask::getId, task.getId())
-                    .eq(WmsAgvTask::getStatus, TASK_PENDING)
-                    .set(WmsAgvTask::getAgvId, best.getId())
-                    .set(WmsAgvTask::getStatus, TASK_TO_PICK)
-                    .set(WmsAgvTask::getStartTime, LocalDateTime.now())
-                    .set(WmsAgvTask::getErrorMsg, null));
-            if (claimed == 0) {
-                // 任务已被别的请求改掉（取消/手动流转），换下一单，别把车也标记成运行中
+            if (claimAndStart(task, best, idleAgvs)) {
+                dockLoad.merge(dockKey, 1, Integer::sum);
+            }
+        }
+    }
+
+    /** 每个取货格当前的在途任务数（已派单、尚未完成，status 1..5） */
+    private Map<String, Integer> activeDockLoad() {
+        Map<String, Integer> load = new HashMap<>();
+        List<WmsAgvTask> active = taskService.lambdaQuery()
+                .in(WmsAgvTask::getStatus, TASK_TO_PICK, TASK_PICKING, TASK_TO_DROP,
+                        TASK_DROPPING)
+                .list();
+        for (WmsAgvTask t : active) {
+            int[] from = resolvePos(t.getFromLocationId());
+            load.merge(cellKey(from[0], from[1]), 1, Integer::sum);
+        }
+        return load;
+    }
+
+    /** 抢占任务并让该车进入运行态；返回是否抢占成功（CAS 失败即失败） */
+    private boolean claimAndStart(WmsAgvTask task, WmsAgvDevice best, List<WmsAgvDevice> idleAgvs) {
+        int claimed = taskService.getBaseMapper().update(null, Wrappers.<WmsAgvTask>lambdaUpdate()
+                .eq(WmsAgvTask::getId, task.getId())
+                .eq(WmsAgvTask::getStatus, TASK_PENDING)
+                .set(WmsAgvTask::getAgvId, best.getId())
+                .set(WmsAgvTask::getStatus, TASK_TO_PICK)
+                .set(WmsAgvTask::getStartTime, LocalDateTime.now())
+                .set(WmsAgvTask::getErrorMsg, null));
+        if (claimed == 0) {
+            // 任务已被别的请求改掉（取消/手动流转），换下一单，别把车也标记成运行中
+            return false;
+        }
+        task.setAgvId(best.getId());
+        task.setStatus(TASK_TO_PICK);
+        task.setStartTime(LocalDateTime.now());
+        task.setErrorMsg(null);
+        // 该任务已重新派发：清掉冷却与避让记录
+        lifecycle.clearCooldown(task.getId());
+        best.setStatus(AGV_RUNNING);
+        deviceService.updateById(best);
+        idleAgvs.remove(best);
+        clearPath(best.getId());
+        writeLog(best.getId(), task.getId(), "状态变更",
+                "任务「" + task.getTaskNo() + "」分配给 " + best.getAgvCode() + "，前往取货");
+        pushTask(task);
+        pushAgv(best);
+        return true;
+    }
+
+    /** 装载格正被一台非空闲车占用（阶段 9.6d）：此类任务先放一放，别让车压到门口排队 */
+    private boolean dockCellBusy(WmsAgvTask task) {
+        int[] from = resolvePos(task.getFromLocationId());
+        if (from == null) {
+            return false;
+        }
+        Long owner = cellOwner.get(cellKey(from[0], from[1]));
+        return owner != null && !isIdleAgv(owner);
+    }
+
+    /**
+     * 批量分配（阶段 9.6b）：本轮所有待分配任务 × 空闲车做 BFS 真实距离矩阵，
+     * 用匈牙利算法求总代价最小的整体匹配，再逐对 CAS 抢占。
+     */
+    private void assignBatch(List<WmsAgvTask> pending, List<WmsAgvDevice> idleAgvs,
+                             Map<Long, Long> loadMap, Map<String, Integer> dockLoad) {
+        if (idleAgvs.isEmpty() || pending.isEmpty()) {
+            return;
+        }
+        List<WmsAgvTask> candidates = new ArrayList<>();
+        List<WmsAgvTask> busyDockCandidates = new ArrayList<>();
+        for (WmsAgvTask task : pending) {
+            if (lifecycle.isInRecycleCooldown(task.getId())) {
                 continue;
             }
-            task.setAgvId(best.getId());
-            task.setStatus(TASK_TO_PICK);
-            task.setStartTime(LocalDateTime.now());
-            task.setErrorMsg(null);
-            // 该任务已重新派发：清掉冷却与避让记录
-            lifecycle.clearCooldown(task.getId());
-            best.setStatus(AGV_RUNNING);
-            deviceService.updateById(best);
-            idleAgvs.remove(best);
-            clearPath(best.getId());
-            writeLog(best.getId(), task.getId(), "状态变更",
-                    "任务「" + task.getTaskNo() + "」分配给 " + best.getAgvCode() + "，前往取货");
-            pushTask(task);
-            pushAgv(best);
+            int[] from = resolvePos(task.getFromLocationId());
+            if (dockLoad.getOrDefault(cellKey(from[0], from[1]), 0) >= MAX_ACTIVE_PER_DOCK) {
+                continue;
+            }
+            // 阶段 9.6d：装载格正被一台非空闲车占着时，优先把车派去“门是空的”任务，
+            // 避免整车趴到已经堵死的门口排队（这是 12 单对照组里 batch 慢于 nearest 的主因）
+            if (dockCellBusy(task)) {
+                busyDockCandidates.add(task);
+                continue;
+            }
+            candidates.add(task);
+            if (candidates.size() >= idleAgvs.size()) {
+                break;
+            }
+        }
+        if (candidates.isEmpty()) {
+            candidates = busyDockCandidates;
+            if (candidates.size() > idleAgvs.size()) {
+                candidates = new ArrayList<>(candidates.subList(0, idleAgvs.size()));
+            }
+        }
+        if (candidates.isEmpty()) {
+            return;
+        }
+        List<int[]> starts = new ArrayList<>();
+        for (WmsAgvDevice agv : idleAgvs) {
+            starts.add(new int[]{agv.getPosX() == null ? 0 : agv.getPosX(),
+                    agv.getPosY() == null ? 0 : agv.getPosY()});
+        }
+        List<int[]> targets = new ArrayList<>();
+        for (WmsAgvTask task : candidates) {
+            targets.add(resolvePos(task.getFromLocationId()));
+        }
+        int[] match = AgvAssigner.assign(gridView, starts, targets);
+        Set<Long> used = new HashSet<>();
+        for (int i = 0; i < match.length; i++) {
+            int idx = match[i];
+            if (idx < 0 || idx >= idleAgvs.size()) {
+                continue;
+            }
+            WmsAgvDevice agv = idleAgvs.get(idx);
+            if (!used.add(agv.getId()) || !idleAgvs.contains(agv)) {
+                continue;
+            }
+            if (claimAndStart(candidates.get(i), agv, idleAgvs)) {
+                int[] from = resolvePos(candidates.get(i).getFromLocationId());
+                dockLoad.merge(cellKey(from[0], from[1]), 1, Integer::sum);
+            }
         }
     }
 
@@ -340,14 +515,89 @@ public class AgvEngineService {
         for (WmsAgvTask task : running) {
             taskByAgv.put(task.getAgvId(), task);
         }
+        // 阶段 9.6d：装载位门禁——同一时刻只允许一台车进入装载格，其余车在外圈排队；
+        // 同时保护在用装载位的进出车道，推挤时不允许把车停到这些格子上
+        rebuildDockLanes(running);
         for (WmsAgvTask task : running) {
             WmsAgvDevice agv = agvById.get(task.getAgvId());
             advanceTask(task, agv, waitGraph);
         }
         // 已经不再等待的 AGV：清掉等待标识并通知前端
         sweepWaiting();
+        // 连续等待 tick 统计（拥塞判定的输入，必须在 sweepWaiting 之后）
+        updateWaitTicks();
         // 等待图成环 → 打破死锁（阶段 4.3）
         detectAndBreakDeadlock(waitGraph, agvById, taskByAgv);
+        // 长链排队（无环）→ 拥塞让行（阶段 9.6d）
+        detectAndBreakCongestion(agvById, taskByAgv);
+        // 空闲车自动归位：避免完成卸货后把装卸区/走廊口堵死（阶段 9.6d）
+        repositionIdleAgvs(agvById);
+        // 停滞任务看门狗：状态与车辆位置连续 120 tick 不变 → 回收任务，保证一定收敛
+        reapStalledTasks(agvById);
+    }
+
+    /**
+     * 阶段 9.6d：停滞任务看门狗。
+     * 排查发现：个别任务会停在「前往取货」且车辆原地不动（不进入等待表、不触发拥塞/死锁），
+     * 属于“派了单但推进不了”的静默卡死。这里用 (任务状态, 车辆坐标) 连续不变判定，
+     * 超过 120 tick 就回收任务（回待分配），由下一轮派单重新规划，避免整批验收被一条任务拖死。
+     */
+    private void reapStalledTasks(Map<Long, WmsAgvDevice> agvById) {
+        for (WmsAgvTask task : taskService.lambdaQuery()
+                .in(WmsAgvTask::getStatus, TASK_TO_PICK, TASK_PICKING, TASK_TO_DROP, TASK_DROPPING, TASK_RETURNING)
+                .isNotNull(WmsAgvTask::getAgvId)
+                .list()) {
+            WmsAgvDevice agv = agvById.get(task.getAgvId());
+            if (agv == null) {
+                continue;
+            }
+            long[] prev = taskProgress.get(task.getId());
+            if (prev != null && prev[0] == task.getStatus() && prev[1] == agv.getPosX() && prev[2] == agv.getPosY()) {
+                prev[3]++;
+            } else {
+                taskProgress.put(task.getId(), new long[]{task.getStatus(), agv.getPosX(), agv.getPosY(), 0});
+                continue;
+            }
+            if (prev[3] >= STALL_TICKS) {
+                taskProgress.remove(task.getId());
+                lifecycle.recycleTask(task, agv, "任务连续 " + STALL_TICKS + " tick 无进展，自动回收重排");
+            }
+        }
+    }
+
+    /**
+     * 阶段 9.6d：空闲车自动归位。
+     * 只走空闲格、不抢任务、不跨格；被堵住就下一 tick 再试。
+     * 目的：解决“最后一单被若干停在卸货区的空闲车永久堵死”的收敛问题。
+     */
+    private void repositionIdleAgvs(Map<Long, WmsAgvDevice> agvById) {
+        for (WmsAgvDevice agv : agvById.values()) {
+            if (agv == null || agv.getStatus() == null || agv.getStatus() != AGV_IDLE) {
+                continue;
+            }
+            if (agv.getHomeX() == null || agv.getHomeY() == null) {
+                continue;
+            }
+            if (agv.getPosX() == agv.getHomeX() && agv.getPosY() == agv.getHomeY()) {
+                continue;
+            }
+            int[] step = oneFreeStep(agv, agv.getHomeX(), agv.getHomeY());
+            if (step == null) {
+                continue;
+            }
+            String oldKey = cellKey(agv.getPosX(), agv.getPosY());
+            Long owner = cellOwner.get(oldKey);
+            if (owner != null && !owner.equals(agv.getId())) {
+                continue;
+            }
+            cellOwner.remove(oldKey);
+            agv.setPosX(step[0]);
+            agv.setPosY(step[1]);
+            cellOwner.put(cellKey(step[0], step[1]), agv.getId());
+            clearPath(agv.getId());
+            deviceService.updateById(agv);
+            pushAgv(agv);
+        }
     }
 
     /** 用当前车辆位置、待命位与库位坐标构建网格快照（阶段 9） */
@@ -458,7 +708,13 @@ public class AgvEngineService {
         while (acc >= 1.0 && !(agv.getPosX() == tx && agv.getPosY() == ty)) {
             int[] next = nextStep(agv, task, tx, ty);
             if (next == null) {
-                // 目标被封锁、暂时不可达：等待通道恢复，10 秒仍不可达则回收任务
+                // 目标被封锁、暂时不可达：先把堵在门口的车推走再重算，仍不可达则等待通道恢复
+                if (tryClearDoor(agv, task, tx, ty)) {
+                    moved = true;
+                    movedCells++;
+                    acc -= 1.0;
+                    continue;
+                }
                 long waited = markWaiting(agv, task, null, "目标暂时不可达，等待通道恢复");
                 escalateWait(agv, task, waited, "目标暂时不可达且无法绕行", null);
                 break;
@@ -469,10 +725,25 @@ public class AgvEngineService {
                 escalateWait(agv, task, waited, "前方格子(" + key + ")封锁且无法绕行", null);
                 break;
             }
+            // 阶段 9.6d：装载位独占——装载格被别的车占用、或要占用装载位出口车道时，在门外等待；
+            // 受控排队不做等待升级（否则会把“正常排队”误回收成“死锁”）
+            if (dockHold(agv, task, next)) {
+                // 被门禁拦住时也尝试把挡在门口的车推走（单宽走廊没有第二条路）
+                if (tryClearDoor(agv, task, tx, ty)) {
+                    moved = true;
+                    movedCells++;
+                    acc -= 1.0;
+                    continue;
+                }
+                dockQueueWaiters.add(agv.getId());
+                markWaiting(agv, task, null, "装载位独占：等待前车完成取货/卸货");
+                break;
+            }
             Long owner = cellOwner.get(key);
             if (owner != null && !owner.equals(agv.getId())) {
-                // 挡路的是空闲车：先请它让位（链式推挤，可跨多跳），避免被闲置车辆堵死（修 D2/D3）
-                if (yields < MAX_YIELD_PER_TICK && isIdleAgv(owner)
+                // 挡路的是空闲车，或已经卡住等待的车：先请它让位（链式推挤，可跨多跳），
+                // 避免被闲置车辆/排队车辆堵死（修 D2/D3，阶段 9.6d 扩展为“等待中的车也可推”）
+                if (yields < MAX_YIELD_PER_TICK && (isIdleAgv(owner) || waitingSince.containsKey(owner))
                         && tryYieldIdle(owner, agv.getId(), key)) {
                     yields++;
                     continue;
@@ -486,7 +757,9 @@ public class AgvEngineService {
                 break;
             }
             // 通过校验：先释放当前格，再占用目标格（同一 tick 内完成，等价双格预留）
-            cellOwner.remove(cellKey(agv.getPosX(), agv.getPosY()));
+            int oldX = agv.getPosX();
+            int oldY = agv.getPosY();
+            cellOwner.remove(cellKey(oldX, oldY));
             agv.setPosX(next[0]);
             agv.setPosY(next[1]);
             cellOwner.put(key, agv.getId());
@@ -496,6 +769,12 @@ public class AgvEngineService {
             movedCells++;
             removePathHead(agv.getId(), next);
             clearWaiting(agv.getId());
+            // 阶段 9.6a：拐弯只走一格——同一 tick 内若方向变了就停，避免位置一跳拐角
+            int dir = next[0] != oldX ? (next[0] > oldX ? 0 : 1) : (next[1] > oldY ? 2 : 3);
+            Integer prevDir = lastDir.put(agv.getId(), dir);
+            if (prevDir != null && prevDir != dir) {
+                break;
+            }
             if (agv.getBattery() != null && agv.getBattery() <= 0) {
                 break;
             }
@@ -521,7 +800,16 @@ public class AgvEngineService {
                 || !targetKey.equals(pathRegistry.target(agvId))
                 || !AgvPathPlanner.isAdjacent(agv.getPosX(), agv.getPosY(), path.get(0));
         if (stale) {
-            path = AgvPathPlanner.findPath(gridView, agv.getPosX(), agv.getPosY(), tx, ty);
+            if (STRATEGY_BATCH.equals(strategyCode)) {
+                // 阶段 9.6c 的“预约表 A*”在 24 车压力下会互相预留造成活锁（12 单实测 10/12 不收敛），
+                // 默认关闭，保留代码与单测；需要时置 -Dwms.agv.reservation=true 再启用。
+                path = reservationEnabled
+                        ? AgvPathPlanner.findPathWithReservation(gridView, agv.getPosX(), agv.getPosY(),
+                                tx, ty, reservations, tickSeq.get(), agvId, true)
+                        : AgvPathPlanner.findPathOneWay(gridView, agv.getPosX(), agv.getPosY(), tx, ty);
+            } else {
+                path = AgvPathPlanner.findPathOneWay(gridView, agv.getPosX(), agv.getPosY(), tx, ty);
+            }
             if (path == null) {
                 pathRegistry.clear(agvId);
                 return null;
@@ -614,6 +902,17 @@ public class AgvEngineService {
                             + " 秒，重新规划路径绕行");
             pushAlert("warn", agv.getAgvCode() + " 等待超时，重新规划路径");
         } else {
+            // 车辆正处在装载位或前一格（关键区）时不要回收：否则任务退回后空闲车留在装载位上，
+            // 会把唯一通道堵死。只清路径让下一 tick 重规划。
+            if (task != null) {
+                int[] dock = loadCellOf(task);
+                int px = agv.getPosX() == null ? 0 : agv.getPosX();
+                int py = agv.getPosY() == null ? 0 : agv.getPosY();
+                if (dock != null && manhattan(px, py, dock[0], dock[1]) <= 1) {
+                    clearPath(agv.getId());
+                    return;
+                }
+            }
             // 第二级：回收任务，任务回到待分配队列，优先级保留
             writeLog(agv.getId(), task == null ? null : task.getId(), "冲突",
                     agv.getAgvCode() + " " + reason + " 持续超过 " + (2 * WAIT_REPLAN_MS / 1000)
@@ -652,6 +951,36 @@ public class AgvEngineService {
      * 按【紧急优先 → 距离目标近优先 → id 小优先】选出赢家，环上其余一方强制让行：
      * 侧移一格空闲格并清空路径重规划；无空闲格则回收任务退回待分配。
      */
+    /**
+     * 朝目标走一格（阶段 9.6a）：优先走差值大的轴，该轴被占/封锁时再试另一轴。
+     * 返回 null 表示两轴都不通，调用方应改为回收任务而不是瞬移。
+     */
+    private int[] oneFreeStep(WmsAgvDevice v, int tx, int ty) {
+        int sx = v.getPosX() == null ? 0 : v.getPosX();
+        int sy = v.getPosY() == null ? 0 : v.getPosY();
+        int dx = Integer.compare(tx, sx);
+        int dy = Integer.compare(ty, sy);
+        List<int[]> candidates = new ArrayList<>(2);
+        if (dx != 0) {
+            candidates.add(new int[]{sx + dx, sy});
+        }
+        if (dy != 0) {
+            candidates.add(new int[]{sx, sy + dy});
+        }
+        for (int[] c : candidates) {
+            String k = cellKey(c[0], c[1]);
+            if (isBlocked(k)) {
+                continue;
+            }
+            Long owner = cellOwner.get(k);
+            if (owner != null && !owner.equals(v.getId())) {
+                continue;
+            }
+            return c;
+        }
+        return null;
+    }
+
     private void detectAndBreakDeadlock(Map<Long, Long> waitGraph,
                                         Map<Long, WmsAgvDevice> agvById,
                                         Map<Long, WmsAgvTask> taskByAgv) {
@@ -668,53 +997,292 @@ public class AgvEngineService {
             return;
         }
         WmsAgvTask task = taskByAgv.get(victim);
-        // 让行方回退：优先回自己的待命位（计划里的"强制一方回退待命"），
-        // 待命位被占或不通时再用链式推挤找一处空格
-        int[] home = findFreeHomeCell(v);
-        if (home != null) {
-            cellOwner.remove(cellKey(v.getPosX(), v.getPosY()));
-            v.setPosX(home[0]);
-            v.setPosY(home[1]);
-            cellOwner.put(cellKey(home[0], home[1]), v.getId());
+        // 阶段 9.6a：让行不再瞬移，只朝目标方向走一格；下一 tick 继续，位置变化始终是单轴
+        int[] target = findFreeHomeCell(v);
+        if (target == null) {
+            target = findFreeSideCell(v, null);
+        }
+        int[] step = target == null ? null : oneFreeStep(v, target[0], target[1]);
+        if (step != null) {
+            int oldX = v.getPosX();
+            int oldY = v.getPosY();
+            cellOwner.remove(cellKey(oldX, oldY));
+            v.setPosX(step[0]);
+            v.setPosY(step[1]);
+            cellOwner.put(cellKey(step[0], step[1]), v.getId());
             v.setBattery(Math.max(0, (v.getBattery() == null ? 100 : v.getBattery()) - BATTERY_PER_CELL));
             deviceService.updateById(v);
             pushAgv(v);
             clearPath(victim);
+            lastDir.remove(victim);
+            deadlockCount.incrementAndGet();
             writeLog(victim, task == null ? null : task.getId(), "冲突",
-                    "检测到死锁等待环 " + cycle + "，" + v.getAgvCode() + " 按规则让行，回退待命位 ("
-                            + home[0] + "," + home[1] + ") 并重新规划路径");
+                    "检测到死锁等待环 " + cycle + "，" + v.getAgvCode() + " 按规则让行，向 ("
+                            + step[0] + "," + step[1] + ") 移动一格并重新规划路径");
             pushAlert("warn", "死锁解除：" + v.getAgvCode() + " 让行");
-        } else {
-            List<int[]> chain = findPushChain(v, null, null);
-            if (chain != null && !chain.isEmpty()) {
-                applyPushChain(chain, v, victim, cellKey(v.getPosX(), v.getPosY()), true);
-                writeLog(victim, task == null ? null : task.getId(), "冲突",
-                        "检测到死锁等待环 " + cycle + "，" + v.getAgvCode() + " 按规则让行并重新规划路径");
-                pushAlert("warn", "死锁解除：" + v.getAgvCode() + " 让行");
-            } else {
-                int[] side = findFreeSideCell(v, null);
-                if (side != null) {
-                    cellOwner.remove(cellKey(v.getPosX(), v.getPosY()));
-                    v.setPosX(side[0]);
-                    v.setPosY(side[1]);
-                    cellOwner.put(cellKey(side[0], side[1]), v.getId());
-                    v.setBattery(Math.max(0, (v.getBattery() == null ? 100 : v.getBattery()) - BATTERY_PER_CELL));
-                    deviceService.updateById(v);
-                    pushAgv(v);
-                    clearPath(victim);
-                    writeLog(victim, task == null ? null : task.getId(), "冲突",
-                            "检测到死锁等待环 " + cycle + "，" + v.getAgvCode() + " 按规则让行，回退到 ("
-                                    + side[0] + "," + side[1] + ") 并重新规划路径");
-                    pushAlert("warn", "死锁解除：" + v.getAgvCode() + " 让行");
-                } else if (task != null) {
-                    writeLog(victim, task.getId(), "冲突",
-                            "检测到死锁等待环 " + cycle + "，" + v.getAgvCode() + " 无空闲格可让行，回收任务");
-                    recycleTask(task, v, "死锁且无空闲格让行，任务退回待分配");
-                }
-            }
+        } else if (task != null) {
+            writeLog(victim, task.getId(), "冲突",
+                    "检测到死锁等待环 " + cycle + "，" + v.getAgvCode() + " 无空闲格可让行，回收任务");
+            recycleTask(task, v, "死锁且无空闲格让行，任务退回待分配");
         }
         clearWaiting(victim);
         waitingThisTick.remove(victim);
+    }
+
+    /** 任务当前阶段的装载格：取货阶段=取货位，卸货阶段=卸货位，其余返回 null */
+    private int[] loadCellOf(WmsAgvTask task) {
+        if (task == null || task.getStatus() == null) {
+            return null;
+        }
+        return switch (task.getStatus()) {
+            case TASK_TO_PICK, TASK_PICKING -> resolvePos(task.getFromLocationId());
+            case TASK_TO_DROP, TASK_DROPPING -> resolvePos(task.getToLocationId());
+            default -> null;
+        };
+    }
+
+    /**
+     * 装载位独占判定（阶段 9.6d）：同一时刻只允许一台车进入取货格/卸货格。
+     * 本步的目标格就是装载格、且已被别的车占用时，不前进——在前一格等待，任务不取消。
+     * 装载格空着就允许进入（多台车同时想进时由格子占用权自然串行化）。
+     */
+    /**
+     * 门口被堵死时，把挡道的邻居（空闲车或正在等待的车）沿链推走一格。
+     * 单宽走廊里没有第二条路，只能靠“让前面的车挪开”恢复通行。
+     */
+    private boolean tryClearDoor(WmsAgvDevice self, WmsAgvTask task, int tx, int ty) {
+        int sx = self.getPosX();
+        int sy = self.getPosY();
+        int[][] dirs = DIRS4.clone();
+        java.util.Arrays.sort(dirs, java.util.Comparator.comparingInt(
+                d -> Math.abs(sx + d[0] - tx) + Math.abs(sy + d[1] - ty)));
+        for (int[] d : dirs) {
+            int nx = sx + d[0];
+            int ny = sy + d[1];
+            if (nx < 0 || ny < 0 || nx > gridView.maxX() || ny > gridView.maxY()) {
+                continue;
+            }
+            String key = cellKey(nx, ny);
+            if (isBlocked(key)) {
+                continue;
+            }
+            Long owner = cellOwner.get(key);
+            if (owner == null || owner.equals(self.getId())) {
+                continue;
+            }
+            if (!isIdleAgv(owner) && !waitingSince.containsKey(owner)) {
+                continue;
+            }
+            if (tryYieldIdle(owner, self.getId(), key)) {
+                writeLog(self.getId(), task == null ? null : task.getId(), "冲突",
+                        "装载位出口被 " + agvCode(owner) + " 堵住，推挤让行一格");
+                pushAlert("推挤让行", "装载位出口被 " + agvCode(owner) + " 堵住，推挤让行");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean dockHold(WmsAgvDevice agv, WmsAgvTask task, int[] next) {
+        int[] dock = loadCellOf(task);
+        if (dock == null || next == null) {
+            return false;
+        }
+        if (agv.getPosX() != null && agv.getPosY() != null
+                && agv.getPosX() == dock[0] && agv.getPosY() == dock[1]) {
+            // 已经在装载位上的车必须能沿出口车道离开，否则会把唯一的门当成禁区而永久卡死
+            return false;
+        }
+        int status = task.getStatus() == null ? -1 : task.getStatus();
+        boolean incoming = status == TASK_TO_PICK || status == TASK_PICKING;
+        if (incoming && isDockExitLane(dock, next)) {
+            // 进站车辆不得占用出站车道，否则取完货的车被堵在装载位里出不来
+            return true;
+        }
+        if (next[0] != dock[0] || next[1] != dock[1]) {
+            // 只有进站车需要让开出口格；出站车（已取货/正在卸货）本身就在出站车道上，
+            // 再拿它的目标装载格出口去拦它，会把整条出站走廊判成禁区。
+            return incoming && isDockExitCell(dock, next);
+        }
+        Long owner = cellOwner.get(cellKey(dock[0], dock[1]));
+        if (owner == null || owner.equals(agv.getId())) {
+            return false;
+        }
+        // 停在装载位上的空闲车交给占用分支去推挤，不能当成“装载位被占用”永久等待
+        return !isIdleAgv(owner);
+    }
+
+    /**
+     * 装载格的“出口相邻格”：从装载格出发、顺着单行方向能走的相邻格（例如 (0,0) 的 (1,0)）。
+     * 这类格子是车内车辆出场唯一的门，禁止被进站车辆当作等待位占用，否则车内车出不来、外面车进不去。
+     */
+    /** 采集在用装载位的进出车道格（装载格 + 顺向最多 8 格），供推挤避让。 */
+    private void rebuildDockLanes(List<WmsAgvTask> running) {
+        for (WmsAgvTask task : running) {
+            int[] dock = loadCellOf(task);
+            if (dock == null) {
+                continue;
+            }
+            dockLaneCells.add(cellKey(dock[0], dock[1]));
+            int x = dock[0];
+            int y = dock[1];
+            for (int i = 0; i < 8; i++) {
+                int[] step = null;
+                for (int[] d : DIRS4) {
+                    int nx = x + d[0];
+                    int ny = y + d[1];
+                    if (nx < 0 || ny < 0 || nx > gridView.maxX() || ny > gridView.maxY()) {
+                        continue;
+                    }
+                    if (AgvPathPlanner.isDirectionAllowed(x, y, d[0], d[1])) {
+                        step = d;
+                        break;
+                    }
+                }
+                if (step == null) {
+                    break;
+                }
+                x += step[0];
+                y += step[1];
+                dockLaneCells.add(cellKey(x, y));
+            }
+        }
+    }
+
+    /**
+     * next 是否落在装载格的出站车道上（从装载格顺向走 3 格的范围）。
+     * 单宽走廊里这段路是取完货的车唯一的出口，进站车辆不得占用。
+     */
+    private boolean isDockExitLane(int[] dock, int[] next) {
+        int x = dock[0];
+        int y = dock[1];
+        for (int i = 0; i < 3; i++) {
+            int[] step = null;
+            for (int[] d : DIRS4) {
+                int nx = x + d[0];
+                int ny = y + d[1];
+                if (nx < 0 || ny < 0 || nx > gridView.maxX() || ny > gridView.maxY()) {
+                    continue;
+                }
+                if (AgvPathPlanner.isDirectionAllowed(x, y, d[0], d[1])) {
+                    step = d;
+                    break;
+                }
+            }
+            if (step == null) {
+                return false;
+            }
+            x += step[0];
+            y += step[1];
+            if (x == next[0] && y == next[1]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isDockExitCell(int[] dock, int[] next) {
+        int dx = next[0] - dock[0];
+        int dy = next[1] - dock[1];
+        return Math.abs(dx) + Math.abs(dy) == 1
+                && AgvPathPlanner.isDirectionAllowed(dock[0], dock[1], dx, dy);
+    }
+
+    /** 每 tick 累计连续等待 tick 数；已恢复行驶的车辆清零 */
+    private void updateWaitTicks() {
+        for (Long id : waitingSince.keySet()) {
+            waitTicksByAgv.merge(id, 1, Integer::sum);
+        }
+        waitTicksByAgv.keySet().retainAll(waitingSince.keySet());
+    }
+
+    /**
+     * 拥塞判定（阶段 9.6d）：等待图没有环，但某台车连续等待超过
+     * {@link #CONGESTION_WAIT_TICKS} 个 tick，说明它排在一条不会自行疏通的长链上。
+     * 按【优先级低 → 离目标远 → id 大】挑一台让位车：任务退回待分配，并朝待命位走一格让路。
+     * 装载位受控排队的车辆（{@link #dockQueueWaiters}）不参与判定，避免把“正常排队”当死锁回收。
+     */
+    private void detectAndBreakCongestion(Map<Long, WmsAgvDevice> agvById,
+                                          Map<Long, WmsAgvTask> taskByAgv) {
+        List<Long> congested = new ArrayList<>();
+        for (Map.Entry<Long, Integer> e : waitTicksByAgv.entrySet()) {
+            if (e.getValue() <= CONGESTION_WAIT_TICKS) {
+                continue;
+            }
+            Long id = e.getKey();
+            boolean gated = dockQueueWaiters.contains(id);
+            // 装载位排队是受控等待，但只给有限豁免：超过 2 倍阈值仍在门外，
+            // 说明门口已被堵死（不是正常吞吐），必须按拥塞处理，否则整队永久冻结。
+            if ((gated && e.getValue() <= 2 * CONGESTION_WAIT_TICKS)
+                    || !waitingSince.containsKey(id) || !taskByAgv.containsKey(id)) {
+                continue;
+            }
+            congested.add(id);
+        }
+        if (congested.isEmpty()) {
+            return;
+        }
+        congested.sort(Comparator
+                .comparingInt((Long id) -> {
+                    WmsAgvTask t = taskByAgv.get(id);
+                    return t == null || t.getPriority() == null ? 0 : t.getPriority();
+                }).reversed()
+                .thenComparingInt(id -> distanceToTarget(id, agvById, taskByAgv))
+                .thenComparingLong(id -> id));
+        int handled = 0;
+        for (int i = congested.size() - 1; i >= 0 && handled < MAX_CONGESTION_PER_TICK; i--) {
+            Long victimId = congested.get(i);
+            WmsAgvDevice v = agvById.get(victimId);
+            WmsAgvTask task = taskByAgv.get(victimId);
+            if (v == null || task == null) {
+                continue;
+            }
+            int ticks = waitTicksByAgv.getOrDefault(victimId, 0);
+            writeLog(victimId, task.getId(), "冲突",
+                    v.getAgvCode() + " 连续等待 " + ticks + " tick 且等待图无环，判定为拥塞");
+            recycleTask(task, v, "拥塞等待超过 " + CONGESTION_WAIT_TICKS + " tick，任务退回待分配", null);
+            waitTicksByAgv.remove(victimId);
+            // 让位：朝待命位（不行则朝侧向空格）走一格，把通道口让开
+            int[] target = findFreeHomeCell(v);
+            if (target == null) {
+                target = findFreeSideCell(v, null);
+            }
+            int[] step = target == null ? null : oneFreeStep(v, target[0], target[1]);
+            if (step != null && applySingleStep(v, step)) {
+                congestionCount.incrementAndGet();
+                writeLog(victimId, task.getId(), "冲突",
+                        v.getAgvCode() + " 拥塞让行，向 (" + step[0] + "," + step[1] + ") 移动一格");
+                pushAlert("warn", "拥塞解除：" + v.getAgvCode() + " 让行");
+            }
+            handled++;
+        }
+    }
+
+    /** 单步落位：校验边界/封锁/占用后挪一格并落库、推送；成功后清路径与预约 */
+    private boolean applySingleStep(WmsAgvDevice v, int[] step) {
+        if (step == null || step[0] < 0 || step[1] < 0
+                || step[0] > gridView.maxX() || step[1] > gridView.maxY()) {
+            return false;
+        }
+        String key = cellKey(step[0], step[1]);
+        if (isBlocked(key)) {
+            return false;
+        }
+        Long owner = cellOwner.get(key);
+        if (owner != null && !owner.equals(v.getId())) {
+            return false;
+        }
+        int oldX = v.getPosX() == null ? 0 : v.getPosX();
+        int oldY = v.getPosY() == null ? 0 : v.getPosY();
+        cellOwner.remove(cellKey(oldX, oldY));
+        v.setPosX(step[0]);
+        v.setPosY(step[1]);
+        cellOwner.put(key, v.getId());
+        v.setBattery(Math.max(0, (v.getBattery() == null ? 100 : v.getBattery()) - BATTERY_PER_CELL));
+        deviceService.updateById(v);
+        pushAgv(v);
+        clearPath(v.getId());
+        return true;
     }
 
     /**
@@ -842,17 +1410,24 @@ public class AgvEngineService {
      */
     private boolean tryYieldIdle(Long ownerId, Long requesterId, String blockedKey) {
         WmsAgvDevice owner = deviceService.getById(ownerId);
-        if (owner == null || owner.getStatus() != AGV_IDLE) {
+        if (owner == null) {
+            return false;
+        }
+        // 空闲车可以直接推；正在等待（尚未恢复行驶）的车也可以推——它这一 tick 本来就不动，
+        // 推开它等于替它让出通道，下一 tick 会按新位置重新规划，任务不受影响。
+        boolean pushable = owner.getStatus() == AGV_IDLE || waitingSince.containsKey(ownerId);
+        if (!pushable) {
             return false;
         }
         // 目标空位不能是请求方正在等的那一格，也不能落在请求方后面的路径上
         // （否则"推过去正好又挡上"，会变成乒乓死循环）
+        // 只避开请求方“下一步就要进”的那一格（blockedKey 已单独排除），不再把整条路径都禁掉：
+        // 单宽走廊里请求方的整条路径就是唯一一条路，全禁会让推挤永远找不到空位。
         Set<String> avoid = new HashSet<>();
         List<int[]> reqPath = pathRegistry.get(requesterId);
-        if (reqPath != null) {
-            for (int[] p : reqPath) {
-                avoid.add(cellKey(p[0], p[1]));
-            }
+        if (reqPath != null && reqPath.size() > 1) {
+            int[] step2 = reqPath.get(1);
+            avoid.add(cellKey(step2[0], step2[1]));
         }
         // 目标空位不能是请求方正在等的那一格，也不能落在请求方后面的路径上
         // （否则"推过去正好又挡上"，会变成乒乓死循环）
@@ -895,13 +1470,14 @@ public class AgvEngineService {
                     }
                     String key = cellKey(nx, ny);
                     if (seen.contains(key) || isBlocked(key)
+                            || dockLaneCells.contains(key)
                             || (excludeKey != null && excludeKey.equals(key))
                             || (avoid != null && avoid.contains(key))) {
                         continue;
                     }
-                    // 这一格是否被车占着？只有空闲车可以被推
+                    // 这一格是否被车占着？空闲车、以及正在等待（本 tick 不动）的车都可以被推
                     Long holder = cellOwner.get(key);
-                    if (holder != null && !isIdleAgv(holder)) {
+                    if (holder != null && !isIdleAgv(holder) && !waitingSince.containsKey(holder)) {
                         continue;
                     }
                     parent.put(key, cur);
@@ -1119,6 +1695,9 @@ public class AgvEngineService {
 
     /** 策略中文名 */
     public static String strategyLabel(String code) {
+        if (STRATEGY_BATCH.equals(code)) {
+            return "BFS距离+匈牙利批量匹配";
+        }
         return STRATEGY_NEAREST_LOAD.equals(code) ? "就近+负载惩罚" : "就近分配";
     }
 
@@ -1128,9 +1707,11 @@ public class AgvEngineService {
      * 而不是改配置文件重启。
      */
     public void setStrategy(String code) {
-        if (!STRATEGY_NEAREST.equals(code) && !STRATEGY_NEAREST_LOAD.equals(code)) {
+        if (!STRATEGY_NEAREST.equals(code) && !STRATEGY_NEAREST_LOAD.equals(code)
+                && !STRATEGY_BATCH.equals(code)) {
             throw new IllegalStateException("不支持的分配策略：" + code
-                    + "（可选 " + STRATEGY_NEAREST + " / " + STRATEGY_NEAREST_LOAD + "）");
+                    + "（可选 " + STRATEGY_NEAREST + " / " + STRATEGY_NEAREST_LOAD
+                    + " / " + STRATEGY_BATCH + "）");
         }
         strategyCode = code;
         writeLog(null, null, "状态变更", "调度策略切换为「" + strategyLabel(code) + "」");
@@ -1256,6 +1837,12 @@ public class AgvEngineService {
             pushAgv(d);
         }
         pathRegistry.clearAll();
+        reservations.clear();
+        lastDir.clear();
+        deadlockCount.set(0);
+        congestionCount.set(0);
+        waitingTickSum.set(0);
+        tickSeq.set(0);
         moveAcc.clear();
         lifecycle.resetRuntimeState();
         cellOwner.clear();
@@ -1264,6 +1851,8 @@ public class AgvEngineService {
         waitingReason.clear();
         waitingThisTick.clear();
         waitStage.clear();
+        waitTicksByAgv.clear();
+        dockQueueWaiters.clear();
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("clearedTasks", tasks);
         result.put("agvCount", limit);
@@ -1342,6 +1931,8 @@ public class AgvEngineService {
     private void recycleTask(WmsAgvTask task, WmsAgvDevice agv, String reason) {
         lifecycle.recycleTask(task, agv, reason);
         moveAcc.remove(agv.getId());
+        // 生命周期只清路径队列；这里补释放顶点预约与上一方向，避免回收后残留预约
+        clearPath(agv.getId());
         clearWaiting(agv.getId());
     }
 
@@ -1355,6 +1946,7 @@ public class AgvEngineService {
     private void recycleTask(WmsAgvTask task, WmsAgvDevice agv, String reason, Long avoidAgvId) {
         lifecycle.recycleTask(task, agv, reason, avoidAgvId);
         moveAcc.remove(agv.getId());
+        clearPath(agv.getId());
         clearWaiting(agv.getId());
     }
 
@@ -1577,6 +2169,8 @@ public class AgvEngineService {
 
     private void clearPath(Long agvId) {
         pathRegistry.clear(agvId);
+        reservations.release(agvId);
+        lastDir.remove(agvId);
     }
 
     /** 该任务是否仍处于回收冷却期（修 D4：冷却期内不派单，杜绝活锁） */
