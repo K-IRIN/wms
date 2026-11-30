@@ -82,6 +82,58 @@ public final class AgvPathPlanner {
         return bfs(grid, sx, sy, tx, ty, avoidOccupied, false);
     }
 
+    /**
+     * 按布局 v2 拓扑寻路（M2）：环上只允许顺时针、环与非环只在固定出入口换道，
+     * 其余格双向四邻接。约束来自 {@link AgvLayout#allow(int, int, int, int)}。
+     */
+    public static List<int[]> findPath(AgvGridView grid, AgvLayout layout,
+                                       int sx, int sy, int tx, int ty) {
+        List<int[]> path = bfsLayout(grid, layout, sx, sy, tx, ty, true);
+        if (path == null) {
+            path = bfsLayout(grid, layout, sx, sy, tx, ty, false);
+        }
+        return path;
+    }
+
+    public static List<int[]> bfsLayout(AgvGridView grid, AgvLayout layout,
+                                        int sx, int sy, int tx, int ty, boolean avoidOccupied) {
+        if (sx == tx && sy == ty) {
+            return new ArrayList<>();
+        }
+        String startKey = cellKey(sx, sy);
+        String goalKey = cellKey(tx, ty);
+        Map<String, int[]> parent = new HashMap<>();
+        Set<String> seen = new HashSet<>();
+        ArrayDeque<int[]> queue = new ArrayDeque<>();
+        queue.add(new int[]{sx, sy});
+        seen.add(startKey);
+        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        while (!queue.isEmpty()) {
+            int[] cur = queue.poll();
+            for (int[] d : dirs) {
+                int nx = cur[0] + d[0];
+                int ny = cur[1] + d[1];
+                if (!layout.allow(cur[0], cur[1], nx, ny)) {
+                    continue;
+                }
+                String key = cellKey(nx, ny);
+                if (seen.contains(key) || grid.isBlocked(nx, ny)) {
+                    continue;
+                }
+                if (avoidOccupied && !key.equals(goalKey) && grid.isOccupied(nx, ny)) {
+                    continue;
+                }
+                parent.put(key, cur);
+                if (key.equals(goalKey)) {
+                    return buildPath(parent, sx, sy, tx, ty);
+                }
+                seen.add(key);
+                queue.add(new int[]{nx, ny});
+            }
+        }
+        return null;
+    }
+
     public static List<int[]> bfs(AgvGridView grid, int sx, int sy, int tx, int ty,
                                   boolean avoidOccupied, boolean oneWay) {
         if (sx == tx && sy == ty) {

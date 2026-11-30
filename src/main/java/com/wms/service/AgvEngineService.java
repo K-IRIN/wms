@@ -8,6 +8,7 @@ import com.wms.entity.WmsAgvTask;
 import com.wms.entity.WmsLocation;
 import com.wms.service.agv.AgvAssigner;
 import com.wms.service.agv.AgvGridView;
+import com.wms.service.agv.AgvLayout;
 import com.wms.service.agv.AgvPathPlanner;
 import com.wms.service.agv.AgvPublisher;
 import com.wms.service.agv.AgvReservationTable;
@@ -144,6 +145,8 @@ public class AgvEngineService {
     private final AgvTaskLifecycle lifecycle;
     /** 阶段 9：路径队列 */
     private final PathRegistry pathRegistry;
+    /** M2：布局 v2 拓扑（wms.agv.layout=v1 时 enabled=false，走旧规则） */
+    private final AgvLayout layout;
 
     /** 全局开关：false 时引擎休眠、不生成任务，系统表现与 v1.0 一致 */
     @Value("${agv.enabled:true}")
@@ -618,6 +621,10 @@ public class AgvEngineService {
             maxX = Math.max(maxX, p[0]);
             maxY = Math.max(maxY, p[1]);
         }
+        if (layout.enabled()) {
+            maxX = Math.max(maxX, layout.maxX());
+            maxY = Math.max(maxY, layout.maxY());
+        }
         gridView = AgvGridView.of(maxX, maxY,
                 new HashSet<>(cellOwner.keySet()), new HashSet<>(blockedCells.keySet()));
     }
@@ -726,6 +733,11 @@ public class AgvEngineService {
                 break;
             }
             String key = cellKey(next[0], next[1]);
+            if (layout.enabled() && !layout.allow(agv.getPosX(), agv.getPosY(), next[0], next[1])) {
+                // 布局 v2：路径与拓扑不一致（缓存路径跨版本/旧规则），丢弃后下一 tick 重算
+                clearPath(agv.getId());
+                break;
+            }
             if (isBlocked(key)) {
                 long waited = markWaiting(agv, task, null, "路径前方格子(" + key + ")封锁，等待绕行");
                 escalateWait(agv, task, waited, "前方格子(" + key + ")封锁且无法绕行", null);
@@ -806,7 +818,10 @@ public class AgvEngineService {
                 || !targetKey.equals(pathRegistry.target(agvId))
                 || !AgvPathPlanner.isAdjacent(agv.getPosX(), agv.getPosY(), path.get(0));
         if (stale) {
-            if (STRATEGY_BATCH.equals(strategyCode)) {
+            if (layout.enabled()) {
+                path = AgvPathPlanner.findPath(gridView, layout,
+                        agv.getPosX(), agv.getPosY(), tx, ty);
+            } else if (STRATEGY_BATCH.equals(strategyCode)) {
                 // 阶段 9.6c 的“预约表 A*”在 24 车压力下会互相预留造成活锁（12 单实测 10/12 不收敛），
                 // 默认关闭，保留代码与单测；需要时置 -Dwms.agv.reservation=true 再启用。
                 path = reservationEnabled
@@ -1090,6 +1105,11 @@ public class AgvEngineService {
     }
 
     private boolean dockHold(WmsAgvDevice agv, WmsAgvTask task, int[] next) {
+        if (layout.enabled()) {
+            // 布局 v2：进出站由单向环与固定出入口保证，旧的“装载位出口车道”启发式基于 v1 奇偶规则，
+            // 在 18x13 拓扑上会把整条巷道误判成禁区，这里交给 layout.allow + 占用表处理。
+            return false;
+        }
         int[] dock = loadCellOf(task);
         if (dock == null || next == null) {
             return false;
@@ -1124,6 +1144,11 @@ public class AgvEngineService {
      */
     /** 采集在用装载位的进出车道格（装载格 + 顺向最多 8 格），供推挤避让。 */
     private void rebuildDockLanes(List<WmsAgvTask> running) {
+        if (layout.enabled()) {
+            // v2 拓扑下装载位出口由单向环唯一确定，旧的顺向 8 格采样没有意义
+            dockLaneCells.clear();
+            return;
+        }
         for (WmsAgvTask task : running) {
             int[] dock = loadCellOf(task);
             if (dock == null) {

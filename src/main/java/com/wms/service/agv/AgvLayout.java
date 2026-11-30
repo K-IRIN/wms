@@ -1,0 +1,227 @@
+package com.wms.service.agv;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PostConstruct;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.stereotype.Component;
+
+import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 布局 v2（18x13 单向环 + 巷道 + 8 月台 + 停车带）的运行时拓扑。
+ *
+ * <p>通过 {@code wms.agv.layout=v1|v2} 切换；默认 v1 时 {@link #enabled()} 为 false，
+ * 引擎完全走旧的坐标规则，保证可一键回滚。</p>
+ */
+@Slf4j
+@Component
+public class AgvLayout {
+
+    public static final String V1 = "v1";
+    public static final String V2 = "v2";
+
+    private final String mode;
+    private final ObjectMapper objectMapper;
+
+    private boolean enabled;
+    private int width;
+    private int height;
+    private final Map<String, String> kinds = new HashMap<>();
+    private final Map<String, String> ringDirs = new HashMap<>();
+    private final List<int[]> parking = new ArrayList<>();
+    private final List<int[]> chargers = new ArrayList<>();
+    private final Map<String, int[]> dockWait = new HashMap<>();
+    private final Set<String> gates = new HashSet<>();
+
+    public AgvLayout(@Value("${wms.agv.layout:v1}") String mode, ObjectMapper objectMapper) {
+        this.mode = mode == null ? V1 : mode.trim().toLowerCase();
+        this.objectMapper = objectMapper;
+    }
+
+    @PostConstruct
+    public void load() {
+        if (!V2.equals(mode)) {
+            enabled = false;
+            log.info("AGV 布局：v1（旧坐标规则，wms.agv.layout={}）", mode);
+            return;
+        }
+        ClassPathResource res = new ClassPathResource("agv/layout-v2.json");
+        try (InputStream in = res.getInputStream()) {
+            JsonNode root = objectMapper.readTree(in);
+            width = root.path("width").asInt(18);
+            height = root.path("height").asInt(13);
+            for (JsonNode c : root.path("cells")) {
+                int x = c.path("x").asInt();
+                int y = c.path("y").asInt();
+                String kind = c.path("kind").asText("road");
+                String key = key(x, y);
+                kinds.put(key, kind);
+                if ("ring".equals(kind)) {
+                    ringDirs.put(key, c.path("dir").asText("E"));
+                }
+                if ("parking".equals(kind)) {
+                    parking.add(new int[]{x, y});
+                }
+                if ("charger".equals(kind)) {
+                    chargers.add(new int[]{x, y});
+                }
+            }
+            for (JsonNode d : root.path("docks")) {
+                dockWait.put(key(d.path("x").asInt(), d.path("y").asInt()),
+                        new int[]{d.path("waitX").asInt(), d.path("waitY").asInt()});
+            }
+            for (int x : new int[]{2, 5, 8, 11, 14}) {
+                gates.add(key(x, 1));
+                gates.add(key(x, 9));
+            }
+            for (int x : new int[]{2, 8, 14}) {
+                gates.add(key(x, 11));
+            }
+            gates.add(key(15, 1));
+            gates.add(key(15, 9));
+            enabled = true;
+            log.info("AGV 布局：v2 加载完成（{}x{}，{} 格，{} 停车位，{} 充电位）",
+                    width, height, kinds.size(), parking.size(), chargers.size());
+        } catch (Exception e) {
+            throw new IllegalStateException("布局 v2 配置加载失败：" + e.getMessage(), e);
+        }
+    }
+
+    public boolean enabled() {
+        return enabled;
+    }
+
+    public String mode() {
+        return mode;
+    }
+
+    public int maxX() {
+        return width - 1;
+    }
+
+    public int maxY() {
+        return height - 1;
+    }
+
+    public String kind(int x, int y) {
+        return kinds.getOrDefault(key(x, y), "road");
+    }
+
+    public boolean inBounds(int x, int y) {
+        return x >= 0 && x < width && y >= 0 && y < height;
+    }
+
+    /** 停车带（空闲车归位目标）。 */
+    public List<int[]> parkingCells() {
+        return Collections.unmodifiableList(parking);
+    }
+
+    /** 充电位。 */
+    public List<int[]> chargerCells() {
+        return Collections.unmodifiableList(chargers);
+    }
+
+    /** 月台装卸位对应的等待位；非月台返回 null。 */
+    public int[] waitOfDock(int x, int y) {
+        return dockWait.get(key(x, y));
+    }
+
+    public boolean isDock(int x, int y) {
+        return "dock".equals(kind(x, y));
+    }
+
+    public boolean isParking(int x, int y) {
+        return "parking".equals(kind(x, y));
+    }
+
+    public boolean isCharger(int x, int y) {
+        return "charger".equals(kind(x, y));
+    }
+
+    /**
+     * 有向移动是否允许：环上只允许顺时针；环与非环之间只允许在固定出入口；
+     * 其余格双向四邻接。
+     */
+    public boolean allow(int fx, int fy, int tx, int ty) {
+        if (!inBounds(tx, ty)) {
+            return false;
+        }
+        if (Math.abs(fx - tx) + Math.abs(fy - ty) != 1) {
+            return false;
+        }
+        String from = kind(fx, fy);
+        String to = kind(tx, ty);
+        if ("ring".equals(from) && "ring".equals(to)) {
+            String dir = ringDirs.getOrDefault(key(fx, fy), "E");
+            switch (dir) {
+                case "E":
+                    return ty == fy && tx == fx + 1;
+                case "W":
+                    return ty == fy && tx == fx - 1;
+                case "S":
+                    return tx == fx && ty == fy + 1;
+                case "N":
+                    return tx == fx && ty == fy - 1;
+                default:
+                    return false;
+            }
+        }
+        if ("ring".equals(from) != "ring".equals(to)) {
+            String gate = "ring".equals(from) ? key(tx, ty) : key(fx, fy);
+            return gates.contains(gate);
+        }
+        return true;
+    }
+
+    /** 前端地图渲染用：全部格子（含类型与环方向）。 */
+    public List<Map<String, Object>> cells() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map.Entry<String, String> e : kinds.entrySet()) {
+            String[] p = e.getKey().split(",");
+            Map<String, Object> m = new java.util.LinkedHashMap<>();
+            m.put("x", Integer.parseInt(p[0]));
+            m.put("y", Integer.parseInt(p[1]));
+            m.put("kind", e.getValue());
+            String dir = ringDirs.get(e.getKey());
+            if (dir != null) {
+                m.put("dir", dir);
+            }
+            out.add(m);
+        }
+        out.sort((a, b) -> {
+            int ya = (Integer) a.get("y");
+            int yb = (Integer) b.get("y");
+            if (ya != yb) {
+                return Integer.compare(ya, yb);
+            }
+            return Integer.compare((Integer) a.get("x"), (Integer) b.get("x"));
+        });
+        return out;
+    }
+
+    public Map<String, Object> info() {
+        Map<String, Object> m = new java.util.LinkedHashMap<>();
+        m.put("mode", mode);
+        m.put("enabled", enabled);
+        m.put("width", enabled ? width : 0);
+        m.put("height", enabled ? height : 0);
+        m.put("cells", enabled ? cells() : Collections.emptyList());
+        m.put("parking", enabled ? parking.stream().map(p -> new int[]{p[0], p[1]}).toList() : Collections.emptyList());
+        m.put("chargers", enabled ? chargers.stream().map(p -> new int[]{p[0], p[1]}).toList() : Collections.emptyList());
+        return m;
+    }
+
+    public static String key(int x, int y) {
+        return x + "," + y;
+    }
+}

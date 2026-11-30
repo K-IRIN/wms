@@ -44,6 +44,14 @@
 
           <rect :width="svgW" :height="svgH" fill="url(#gridDots)" rx="10" />
 
+          <!-- M2 布局 v2 地面层：环/巷道/停车/充电配色，数据来自 GET /agv/layout -->
+          <g v-if="layoutInfo.enabled">
+            <rect v-for="c in groundCells" :key="'ground' + c.x + '-' + c.y"
+              :x="cellX(c.x)" :y="cellY(c.y)" :width="cell" :height="cell" rx="6"
+              :fill="groundStyle(c.kind).fill" :stroke="groundStyle(c.kind).stroke"
+              stroke-width="0.8" opacity="0.85" />
+          </g>
+
           <!-- 库位格子 -->
           <g v-for="loc in locations" :key="'loc' + loc.id">
             <rect
@@ -148,7 +156,7 @@ import { ref, reactive, computed, onMounted, watch, nextTick } from 'vue'
 import { useRoute } from 'vue-router'
 import { Close, Minus, Plus } from '@element-plus/icons-vue'
 import { useAgvStore } from '../../../store/agv'
-import { listAgvDevice, listActiveAgvTask } from '../../../api/agv'
+import { listAgvDevice, listActiveAgvTask, getAgvLayout } from '../../../api/agv'
 import { listAllLocation } from '../../../api/base'
 
 const agvStore = useAgvStore()
@@ -156,6 +164,11 @@ const loading = ref(false)
 const locations = ref([])      // 全部库位（含坐标）
 const selected = ref(null)     // 当前点选的 AGV
 const showPath = ref(true)     // 是否显示任务路径
+// M2：布局 v2 拓扑（GET /agv/layout；v1 时 enabled=false，不画地面层）
+const layoutInfo = ref({ enabled: false, cells: [], width: 0, height: 0 })
+const groundCells = computed(() =>
+  (layoutInfo.value.cells || []).filter(c => ['ring', 'aisle', 'parking', 'charger', 'road'].includes(c.kind))
+)
 // 格子边长：支持 ?cell=84（独立大屏用更大格子），缺省 64，范围 40~110
 const route = useRoute()
 const initialCell = Number(route.query.cell)
@@ -179,8 +192,8 @@ const waitingOf = (id) => agvStore.waiting[id]
 const cell = computed(() => cellSize.value)
 const step = computed(() => cell.value + GAP)
 // 网格范围：库位坐标 + AGV 当前/待命坐标取最大
-const maxX = computed(() => Math.max(2, ...locations.value.map(l => l.posX ?? 0), ...agvList.value.map(a => Math.max(a.posX ?? 0, a.homeX ?? 0))))
-const maxY = computed(() => Math.max(2, ...locations.value.map(l => l.posY ?? 0), ...agvList.value.map(a => Math.max(a.posY ?? 0, a.homeY ?? 0))))
+const maxX = computed(() => Math.max(2, layoutInfo.value.enabled ? layoutInfo.value.width - 1 : 0, ...locations.value.map(l => l.posX ?? 0), ...agvList.value.map(a => Math.max(a.posX ?? 0, a.homeX ?? 0))))
+const maxY = computed(() => Math.max(2, layoutInfo.value.enabled ? layoutInfo.value.height - 1 : 0, ...locations.value.map(l => l.posY ?? 0), ...agvList.value.map(a => Math.max(a.posY ?? 0, a.homeY ?? 0))))
 const svgW = computed(() => PAD * 2 + (maxX.value + 1) * step.value - GAP)
 const svgH = computed(() => PAD * 2 + (maxY.value + 1) * step.value - GAP + 16) // 底部留 AGV 编号文字空间
 
@@ -202,6 +215,21 @@ function locStyle(loc) {
 function agvColor(agv) {
   if (agv.enabled === 0) return '#6b7a99'
   return { 0: '#22b07d', 1: '#4f8dff', 2: '#e6a23c', 3: '#f56c6c' }[agv.status] || '#6b7a99'
+}
+// 布局 v2 地面配色：环淡蓝、巷道淡青、停车淡灰、充电淡绿、其余透明
+function groundStyle(kind) {
+  switch (kind) {
+    case 'ring':
+      return { fill: 'rgba(79,141,255,0.10)', stroke: 'rgba(79,141,255,0.25)' }
+    case 'aisle':
+      return { fill: 'rgba(64,190,190,0.08)', stroke: 'rgba(64,190,190,0.20)' }
+    case 'parking':
+      return { fill: 'rgba(142,162,201,0.10)', stroke: 'rgba(142,162,201,0.22)' }
+    case 'charger':
+      return { fill: 'rgba(103,194,58,0.14)', stroke: 'rgba(103,194,58,0.35)' }
+    default:
+      return { fill: 'transparent', stroke: 'transparent' }
+  }
 }
 const batteryColor = (b) => (b > 50 ? '#67c23a' : b > 20 ? '#e6a23c' : '#f56c6c')
 const countByStatus = (s) => agvList.value.filter(a => a.status === s).length
@@ -271,8 +299,11 @@ watch(
 onMounted(async () => {
   loading.value = true
   try {
-    const [locRes, agvRes, taskRes] = await Promise.all([listAllLocation(), listAgvDevice(), listActiveAgvTask()])
+    const [locRes, agvRes, taskRes, layoutRes] = await Promise.all([
+      listAllLocation(), listAgvDevice(), listActiveAgvTask(), getAgvLayout()
+    ])
     locations.value = locRes.data.filter(l => l.posX != null && l.posY != null)
+    layoutInfo.value = layoutRes.data || { enabled: false, cells: [] }
     agvStore.seedAgvs(agvRes.data)
     agvStore.seedTasks(taskRes.data)
     await nextTick()
