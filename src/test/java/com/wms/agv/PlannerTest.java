@@ -1,6 +1,7 @@
 package com.wms.agv;
 
 import com.wms.service.agv.AgvGridView;
+import com.wms.service.agv.AgvReservationTable;
 import com.wms.service.agv.AgvPathPlanner;
 import org.junit.jupiter.api.Test;
 
@@ -185,6 +186,38 @@ class PlannerTest {
         }
         java.util.Collections.reverse(cells);
         return cells;
+    }
+
+    // ---------- 阶段 9.6c：A* + 顶点预约 ----------
+
+    @Test
+    void aStarFindsShortestPathOnEmptyGrid() {
+        AgvGridView g = AgvGridView.of(8, 8, Set.of(), Set.of());
+        AgvReservationTable res = new AgvReservationTable();
+        List<int[]> path = AgvPathPlanner.findPathWithReservation(g, 1, 1, 5, 4, res, 0L, 1L);
+        assertNotNull(path);
+        assertEquals(7, path.size());
+        assertTrue(isValidChain(1, 1, path));
+    }
+
+    @Test
+    void aStarDetoursAroundReservedCell() {
+        // 目标 (3,0) 在 (2,0) 被别车预约到第 100 tick，本车绕上方一格走
+        AgvGridView g = AgvGridView.of(6, 6, Set.of(), Set.of());
+        AgvReservationTable res = new AgvReservationTable();
+        res.reserve(9L, List.of(new int[]{2, 0}), 0L, 100);
+        List<int[]> path = AgvPathPlanner.findPathWithReservation(g, 0, 0, 3, 0, res, 0L, 1L);
+        assertNotNull(path);
+        assertTrue(path.stream().noneMatch(c -> c[0] == 2 && c[1] == 0),
+                "不应穿过被他人预约的格子");
+        assertTrue(isValidChain(0, 0, path));
+    }
+
+    @Test
+    void aStarReturnsNullWhenTargetSealed() {
+        AgvGridView g = AgvGridView.of(4, 4, Set.of(), Set.of("1,0", "0,1"));
+        AgvReservationTable res = new AgvReservationTable();
+        assertNull(AgvPathPlanner.findPathWithReservation(g, 0, 0, 0, 4, res, 0L, 1L));
     }
 
     private static boolean isValidChain(int sx, int sy, List<int[]> path) {

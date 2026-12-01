@@ -3,6 +3,8 @@ import request from '../utils/request'
 // ==================== AGV 设备档案（v2.0 WCS-AGV 扩展） ====================
 export const pageAgvDevice = (params) => request.get('/agv/device/page', { params })
 export const listAgvDevice = () => request.get('/agv/device/list')
+// M2：布局 v2 拓扑（环/巷道/月台/停车/充电），v1 时返回 enabled=false
+export const getAgvLayout = () => request.get('/agv/layout')
 export const addAgvDevice = (data) => request.post('/agv/device/add', data)
 export const updateAgvDevice = (data) => request.put('/agv/device/update', data)
 export const updateAgvDeviceStatus = (id, enabled) => request.put(`/agv/device/status/${id}/${enabled}`)

@@ -1,0 +1,38 @@
+-- v3 拓扑：贯通式货架 + 双宽巷道（M3.1）
+-- 只改坐标，不改表结构、不改编码；执行前请备份 wms_location
+SET NAMES utf8mb4;
+START TRANSACTION;
+UPDATE wms_location SET pos_x=1, pos_y=1 WHERE location_code='A01-DOCK';
+UPDATE wms_location SET pos_x=1, pos_y=3 WHERE location_code='A01-DOCK-N';
+UPDATE wms_location SET pos_x=1, pos_y=5 WHERE location_code='A01-DOCK-W3';
+UPDATE wms_location SET pos_x=1, pos_y=7 WHERE location_code='A01-DOCK-W4';
+UPDATE wms_location SET pos_x=16, pos_y=1 WHERE location_code='A01-DOCK-OUT';
+UPDATE wms_location SET pos_x=16, pos_y=3 WHERE location_code='A01-DOCK-NOUT';
+UPDATE wms_location SET pos_x=16, pos_y=5 WHERE location_code='A01-DOCK-E3';
+UPDATE wms_location SET pos_x=16, pos_y=7 WHERE location_code='A01-DOCK-E4';
+UPDATE wms_location SET pos_x=4, pos_y=2 WHERE location_code='A02-02-01';
+UPDATE wms_location SET pos_x=5, pos_y=2 WHERE location_code='A02-02-02';
+UPDATE wms_location SET pos_x=8, pos_y=2 WHERE location_code='A02-02-03';
+UPDATE wms_location SET pos_x=9, pos_y=2 WHERE location_code='A02-02-04';
+UPDATE wms_location SET pos_x=4, pos_y=3 WHERE location_code='A02-02-05';
+UPDATE wms_location SET pos_x=5, pos_y=3 WHERE location_code='A02-02-06';
+UPDATE wms_location SET pos_x=8, pos_y=3 WHERE location_code='A02-04-01';
+UPDATE wms_location SET pos_x=9, pos_y=3 WHERE location_code='A02-04-02';
+UPDATE wms_location SET pos_x=4, pos_y=4 WHERE location_code='A02-04-03';
+UPDATE wms_location SET pos_x=5, pos_y=4 WHERE location_code='A02-04-04';
+UPDATE wms_location SET pos_x=8, pos_y=4 WHERE location_code='A02-04-05';
+UPDATE wms_location SET pos_x=9, pos_y=4 WHERE location_code='A02-04-06';
+UPDATE wms_location SET pos_x=4, pos_y=6 WHERE location_code='A02-05-01';
+UPDATE wms_location SET pos_x=5, pos_y=6 WHERE location_code='A02-05-02';
+UPDATE wms_location SET pos_x=8, pos_y=6 WHERE location_code='A02-05-03';
+UPDATE wms_location SET pos_x=9, pos_y=6 WHERE location_code='A02-05-04';
+UPDATE wms_location SET pos_x=4, pos_y=7 WHERE location_code='A02-05-05';
+UPDATE wms_location SET pos_x=5, pos_y=7 WHERE location_code='A02-05-06';
+UPDATE wms_location SET pos_x=8, pos_y=7 WHERE location_code='A02-07-01';
+UPDATE wms_location SET pos_x=9, pos_y=7 WHERE location_code='A02-07-02';
+UPDATE wms_location SET pos_x=4, pos_y=8 WHERE location_code='A02-07-03';
+UPDATE wms_location SET pos_x=5, pos_y=8 WHERE location_code='A02-07-04';
+UPDATE wms_location SET pos_x=8, pos_y=8 WHERE location_code='A02-07-05';
+UPDATE wms_location SET pos_x=9, pos_y=8 WHERE location_code='A02-07-06';
+COMMIT;
+SELECT location_code,pos_x,pos_y,goods_type FROM wms_location ORDER BY location_code;

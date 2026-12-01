@@ -1,0 +1,4 @@
+﻿ts,layout,fleet,tasks,strategy,seed,repeat,converged,makespan_s,wall_s,done,cancelled,total,completion_rate,avg_wait_s,p95_wait_s,empty_rate,fleet_util,deadlock_breaks,congestion,replans,charge_queue_s,tick_p99_ms,min_battery
+2026-11-30 16:18:09,v2,12,12,nearest,20261130,1,True,39.0,62.6,12,0,12,100.0,1.0,1.0,75.1,126.1,4,0,,,154,
+2026-11-30 16:19:22,v2,12,12,nearest,20261130,2,True,48.0,70.7,12,0,12,100.0,0.83,1.0,74.6,101.4,3,0,,,103,
+2026-11-30 16:20:27,v2,12,12,nearest,20261130,3,True,40.0,62.7,12,0,12,100.0,1.0,1.0,75.1,123.3,4,0,,,103,

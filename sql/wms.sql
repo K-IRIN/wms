@@ -582,10 +582,13 @@ INSERT INTO wms_agv_device (agv_code, agv_name, max_load, speed, battery, status
 ('AGV-07', '搬运七号', 600.00, 1.00, 100, 0, 1, 7, 3, 7, 3, '东通道待命位'),
 ('AGV-08', '搬运八号', 600.00, 0.80, 100, 0, 1, 7, 6, 7, 6, '东通道待命位·低速车');
 
--- 两个虚拟月台：西侧收货月台 (0,0)、东侧发货月台 (7,0)
+-- 四个虚拟月台：南侧一对（西收货 (0,0) / 东发货 (7,0)）+ 北侧一对（西收货 (0,8) / 东发货 (7,8)）
+-- 北侧一对用于阶段 9.6 多车吞吐对照：48 单按 4 个门分流，避免全挤在单一门口
 INSERT INTO wms_location (area_id, location_code, capacity, goods_type, status, remark, pos_x, pos_y) VALUES
-(1, 'A01-DOCK',     NULL, 'AGV虚拟月台', 0, 'AGV 装卸货月台（西侧，收货）', 0, 0),
-(1, 'A01-DOCK-OUT', NULL, 'AGV虚拟月台', 0, 'AGV 装卸货月台（东侧，发货）', 7, 0);
+(1, 'A01-DOCK',     NULL, 'AGV虚拟月台', 0, 'AGV 装卸货月台（西南，收货）', 0, 0),
+(1, 'A01-DOCK-OUT', NULL, 'AGV虚拟月台', 0, 'AGV 装卸货月台（东南，发货）', 7, 0),
+(1, 'A01-DOCK-N',     NULL, 'AGV虚拟月台', 0, 'AGV 装卸货月台（西北，收货）', 0, 8),
+(1, 'A01-DOCK-NOUT',  NULL, 'AGV虚拟月台', 0, 'AGV 装卸货月台（东北，发货）', 7, 8);
 
 -- 24 个存储库位：编号规则 A02-{行号y}-{列号x}，与 BasLocationController.parsePosFromCode 一致
 INSERT INTO wms_location (area_id, location_code, capacity, goods_type, status, remark, pos_x, pos_y) VALUES
