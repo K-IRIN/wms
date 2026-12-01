@@ -2,7 +2,7 @@
   <div class="dashboard">
     <!-- 顶部统计卡片 -->
     <el-row :gutter="12">
-      <el-col :span="4" v-for="card in cards" :key="card.title">
+      <el-col :xs="12" :sm="8" :md="6" :lg="6" :xl="4" v-for="card in cards" :key="card.title">
         <el-card shadow="hover" class="stat-card">
           <div class="stat-icon" :style="{ background: card.bg, color: card.color }">
             <el-icon :size="20"><component :is="card.icon" /></el-icon>

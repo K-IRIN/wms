@@ -260,10 +260,13 @@ def main():
             s.close()
             time.sleep(3)
             p2 = (metrics(admin).get("publisher") or {})
-            if (p2.get("onlineSessions") or 0) == 0:
-                ok("客户端异常断开后在线会话已清理（onlineSessions=0）")
+            baseline = (before.get("onlineSessions") or 0)
+            if (p2.get("onlineSessions") or 0) <= baseline:
+                ok("客户端异常断开后在线会话已回落到基线（%s→%s）"
+                   % (baseline, p2.get("onlineSessions")))
             else:
-                fail("客户端断开后仍有 %s 个在线会话" % p2.get("onlineSessions"))
+                fail("客户端断开后在线会话未清理：%s（基线 %s）"
+                     % (p2.get("onlineSessions"), baseline))
 
     # ---------- 汇总 ----------
     log("")

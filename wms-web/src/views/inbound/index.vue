@@ -35,7 +35,12 @@
 
       <!-- 单据列表 -->
       <el-table :data="rows" v-loading="loading" border>
-        <el-table-column prop="orderNo" label="入库单号" width="150" />
+        <el-table-column prop="orderNo" label="入库单号" width="150" fixed="left" />
+        <el-table-column label="状态" width="90" align="center" fixed="left">
+          <template #default="{ row }">
+            <el-tag :type="statusType(row.status)" size="small">{{ statusText(row.status) }}</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="供应商" min-width="150">
           <template #default="{ row }">{{ supplierName(row.supplierId) }}</template>
         </el-table-column>
@@ -45,11 +50,6 @@
         <el-table-column prop="orderDate" label="入库日期" width="105" />
         <el-table-column prop="totalAmount" label="总金额" width="110" align="right">
           <template #default="{ row }">¥ {{ row.totalAmount }}</template>
-        </el-table-column>
-        <el-table-column label="状态" width="90" align="center">
-          <template #default="{ row }">
-            <el-tag :type="statusType(row.status)" size="small">{{ statusText(row.status) }}</el-tag>
-          </template>
         </el-table-column>
         <el-table-column prop="applicant" label="制单人" width="100" />
         <el-table-column prop="createTime" label="创建时间" width="160">
@@ -163,6 +163,14 @@
           <el-descriptions-item label="审核人">{{ detail.auditor || '—' }}</el-descriptions-item>
           <el-descriptions-item label="审核意见" :span="2">{{ detail.auditRemark || '—' }}</el-descriptions-item>
           <el-descriptions-item label="备注" :span="2">{{ detail.remark || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="AGV 搬运" :span="2">
+            <template v-if="agvTasks.length">
+              <el-tag v-for="t in agvTasks" :key="t.id" :type="agvTaskType(t.status)" size="small" style="margin-right: 6px">
+                {{ t.taskNo }} · {{ agvTaskText(t.status) }}
+              </el-tag>
+            </template>
+            <span v-else style="color: #909399">尚未生成搬运任务（上架后自动创建）</span>
+          </el-descriptions-item>
         </el-descriptions>
 
         <h4 style="margin: 16px 0 8px">明细（{{ detail.items.length }} 条）</h4>
@@ -403,16 +411,39 @@ const detail = ref(null)
 const auditRemark = ref('')
 const auditing = ref(false)
 
+// 该入库单对应的 AGV 搬运任务（P0-1：审核前可见进度）
+const agvTasks = ref([])
+const AGV_TASK_TEXT = ['待分配', '前往取货', '取货中', '前往卸货', '卸货中', '返回待命', '已完成', '已取消']
+const agvTaskText = (s) => AGV_TASK_TEXT[s] || ('状态' + s)
+const agvTaskType = (s) => (s === 6 ? 'success' : s === 7 ? 'info' : 'warning')
+const agvRunning = computed(() => agvTasks.value.some((t) => t.status <= 5))
+
+async function loadAgvTasks(orderNo) {
+  if (!orderNo) {
+    agvTasks.value = []
+    return
+  }
+  try {
+    const res = await request.get('/agv/task/page', { params: { pageNum: 1, pageSize: 20, keyword: orderNo } })
+    const list = res?.data?.records || res?.data?.list || []
+    agvTasks.value = list.filter((t) => t.orderNo === orderNo)
+  } catch {
+    agvTasks.value = []
+  }
+}
+
 async function openDetail(id) {
   const res = await getInboundDetail(id)
   detail.value = res.data
   auditRemark.value = ''
   detailVisible.value = true
+  await loadAgvTasks(res.data.orderNo)
 }
 
 async function refreshDetail() {
   const res = await getInboundDetail(detail.value.id)
   detail.value = res.data
+  await loadAgvTasks(res.data.orderNo)
 }
 
 const qualityVisible = ref(false)
@@ -472,6 +503,12 @@ async function cancelShelf(item) {
 }
 
 async function audit(approve) {
+  if (approve && agvRunning.value) {
+    const t = agvTasks.value.find((x) => x.status <= 5)
+    ElMessage.warning(`搬运任务 ${t?.taskNo || ''} 尚未完成（${agvTaskText(t?.status)}），请等待 AGV 送达后再审核`)
+    await loadAgvTasks(detail.value.orderNo)
+    return
+  }
   auditing.value = true
   try {
     await auditInbound({ id: detail.value.id, approve, auditRemark: auditRemark.value })

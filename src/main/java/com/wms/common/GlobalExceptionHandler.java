@@ -41,7 +41,11 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(BizException.class)
     public ResponseEntity<Result<Void>> handleBizException(BizException e) {
         log.warn("业务异常：{}", e.getMessage());
-        return ResponseEntity.status(httpStatusOf(e.getCode())).body(Result.fail(e.getCode(), e.getMessage()));
+        // 未显式指定 code 的业务拒绝（未质检 / 搬运未完成 / 状态不可审核 …）本质是“当前状态冲突”，
+        // HTTP 用 409 而不是 500，避免浏览器/监控把用户操作失败当成服务端故障。
+        // body.code 仍保留原值（500），保证既有验收脚本按 code 断言的兼容性。
+        HttpStatus status = e.getCode() == 500 ? HttpStatus.CONFLICT : httpStatusOf(e.getCode());
+        return ResponseEntity.status(status).body(Result.fail(e.getCode(), e.getMessage()));
     }
 
     /**

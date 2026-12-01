@@ -134,6 +134,8 @@ public class AgvEngineService {
     private static final int DISPATCH_PER_DOCK = 4;
     /** M4：单 tick 全局最多放行几台，避免 24 车同时离场扑门 */
     private static final int DISPATCH_PER_TICK = 24;
+    /** 待分配老化阈值（秒）：超过该时长不再受门容量限制，防止老任务被新单饿死 */
+    private static final int DISPATCH_AGING_SECONDS = 120;
     /** 拥塞判定阈值（tick）：车辆连续等待超过该值且不属于装载位排队，判为拥塞 */
     private static final int CONGESTION_WAIT_TICKS = 20;
     /** 单 tick 最多处理的拥塞车辆数，避免一次回收一大片任务 */
@@ -239,6 +241,8 @@ public class AgvEngineService {
     private final Map<Long, Integer> stallRecycles = new java.util.concurrent.ConcurrentHashMap<>();
     /** M4：上一 tick 被投放节流留下的待分配任务数（观测用） */
     private volatile int dispatchDeferred;
+    /** 最近一次派单中被“老化”强制放行的任务数（诊断老化是否生效） */
+    private volatile int dispatchAged;
     /** 最近 tick 耗时（毫秒），最多保留 3600 个（1 小时） */
     /** M4.3 诊断：破环热点的格坐标计数（临时，定位完即删）。 */
     private final Map<String, java.util.concurrent.atomic.AtomicInteger> breakHotspots
@@ -324,6 +328,7 @@ public class AgvEngineService {
         map.put("reservationCells", reservations.size());
         map.put("waitingAgvs", waitingSince.size());
         map.put("dispatchDeferred", dispatchDeferred);
+        map.put("dispatchAged", dispatchAged);
         map.put("dispatchPerDock", DISPATCH_PER_DOCK);
         map.put("dispatchPerTick", DISPATCH_PER_TICK);
         map.put("avgWaitAgvsPerTick", tickSeq.get() == 0 ? 0
@@ -359,6 +364,14 @@ public class AgvEngineService {
     // ==================== 任务分配 ====================
 
     /** 待分配任务 → 挑选最优空闲 AGV（紧急任务优先，距离最近优先） */
+    /** 任务已等待秒数（无创建时间视为 0） */
+    private static long waitedSeconds(WmsAgvTask task, LocalDateTime now) {
+        if (task.getCreateTime() == null) {
+            return 0;
+        }
+        return java.time.Duration.between(task.getCreateTime(), now).getSeconds();
+    }
+
     private void assignPendingTasks() {
         List<WmsAgvTask> pending = taskService.lambdaQuery()
                 .eq(WmsAgvTask::getStatus, TASK_PENDING)
@@ -371,26 +384,34 @@ public class AgvEngineService {
         // 装载格吞吐控制：同一个取货格在途车辆过多时，单宽走廊的排队会顶死出口，
         // 先把多出来的任务留在待分配，等在途车辆完成后再放行（任务不丢、不取消）。
         Map<String, Integer> dockLoad = activeDockLoad();
+        LocalDateTime now = LocalDateTime.now();
+        // 老化：等待超过阈值的任务不再受门容量限制，避免“新单一直派、老单永远等”（实测 19/36 分钟饥饿）
+        Set<Long> agedIds = new HashSet<>();
         pending.removeIf(t -> {
+            long waited = waitedSeconds(t, now);
+            if (waited >= DISPATCH_AGING_SECONDS) {
+                agedIds.add(t.getId());
+                return false;
+            }
             int[] from = resolvePos(t.getFromLocationId());
             return dockLoad.getOrDefault(cellKey(from[0], from[1]), 0) >= MAX_ACTIVE_PER_DOCK;
         });
+        dispatchAged = agedIds.size();
         if (pending.isEmpty()) {
             return;
         }
         // M4：投放节流——每门在途更严（2 台）、单 tick 全局放行上限，避免 24 车同时扑门
         List<AgvDispatchPolicy.Candidate> candidates = new ArrayList<>(pending.size());
-        LocalDateTime now = LocalDateTime.now();
         for (WmsAgvTask t : pending) {
             int[] from = resolvePos(t.getFromLocationId());
             String key = cellKey(from[0], from[1]);
-            long waited = t.getCreateTime() == null ? 0
-                    : java.time.Duration.between(t.getCreateTime(), now).getSeconds();
             candidates.add(new AgvDispatchPolicy.Candidate(t.getId(), key,
-                    t.getPriority() == null ? 0 : t.getPriority(), waited));
+                    t.getPriority() == null ? 0 : t.getPriority(), waitedSeconds(t, now)));
         }
         Set<Long> allowed = new HashSet<>(AgvDispatchPolicy.select(candidates, dockLoad,
                 DISPATCH_PER_DOCK, DISPATCH_PER_TICK));
+        // 老化任务即便门容量已满也强制放行（只受空闲车与单 tick 上限约束）
+        allowed.addAll(agedIds);
         dispatchDeferred = pending.size() - allowed.size();
         pending.removeIf(t -> !allowed.contains(t.getId()));
         if (pending.isEmpty()) {
@@ -417,7 +438,8 @@ public class AgvEngineService {
             }
             int[] from = resolvePos(task.getFromLocationId());
             String dockKey = cellKey(from[0], from[1]);
-            if (dockLoad.getOrDefault(dockKey, 0) >= MAX_ACTIVE_PER_DOCK) {
+            if (!agedIds.contains(task.getId())
+                    && dockLoad.getOrDefault(dockKey, 0) >= MAX_ACTIVE_PER_DOCK) {
                 continue;
             }
             // 距离取货点曼哈顿距离最近的 AGV 优先；近+负载惩罚策略额外叠加负载分（阶段 5.3）
