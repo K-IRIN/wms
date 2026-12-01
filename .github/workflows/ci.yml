@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  backend:
+    name: 后端构建与测试
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: wms_it
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - name: 导入测试库结构
+        run: |
+          python3 -c "import re;s=open('sql/wms.sql',encoding='utf-8').read();s=re.sub(r'(?im)^\s*CREATE\s+DATABASE.*?;\s*$','',s);s=re.sub(r'(?im)^\s*USE\s+wms\s*;\s*$','',s);open('/tmp/wms_it.sql','w',encoding='utf-8').write(s)"
+          mysql -h127.0.0.1 -uroot -proot wms_it < /tmp/wms_it.sql
+      - name: 单元测试（含 it 用例）
+        env:
+          DB_PASSWORD: root
+          JWT_SECRET: ci-only-jwt-secret-0123456789abcdef0123456789abcdef
+        run: mvn -B test -Dwms.it=true
+      - name: 打包（跳过重复测试）
+        run: mvn -B -DskipTests package
+
+  frontend:
+    name: 前端构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: 安装依赖并构建
+        run: |
+          npm --prefix wms-web ci || npm --prefix wms-web install
+          npm --prefix wms-web run build

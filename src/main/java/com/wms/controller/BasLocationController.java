@@ -32,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import com.wms.dto.request.*;
 
 /**
  * 库区库位管理：仓库→库区→库位 三级树形结构维护
@@ -178,22 +179,24 @@ public class BasLocationController {
     @OperationLog("新增库区")
     @RequireRole({"ADMIN", "MANAGER"})
     @PostMapping("/area/add")
-    public Result<Void> addArea(@RequestBody WmsArea area) {
-        if (area.getWarehouseId() == null) {
+    public Result<Void> addArea(@RequestBody AreaDTO req) {
+        WmsArea entity = new WmsArea();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        if (entity.getWarehouseId() == null) {
             throw new BizException("请选择所属仓库");
         }
         long count = areaService.lambdaQuery()
-                .eq(WmsArea::getWarehouseId, area.getWarehouseId())
-                .eq(WmsArea::getAreaCode, area.getAreaCode())
+                .eq(WmsArea::getWarehouseId, entity.getWarehouseId())
+                .eq(WmsArea::getAreaCode, entity.getAreaCode())
                 .count();
         if (count > 0) {
-            throw new BizException("该仓库下库区编号已存在：" + area.getAreaCode());
+            throw new BizException("该仓库下库区编号已存在：" + entity.getAreaCode());
         }
-        area.setId(null);
-        if (area.getStatus() == null) {
-            area.setStatus(1);
+        entity.setId(null);
+        if (entity.getStatus() == null) {
+            entity.setStatus(1);
         }
-        areaService.save(area);
+        areaService.save(entity);
         return Result.ok();
     }
 
@@ -201,11 +204,13 @@ public class BasLocationController {
     @OperationLog("编辑库区")
     @RequireRole({"ADMIN", "MANAGER"})
     @PutMapping("/area/update")
-    public Result<Void> updateArea(@RequestBody WmsArea area) {
-        if (area.getId() == null) {
+    public Result<Void> updateArea(@RequestBody AreaDTO req) {
+        WmsArea entity = new WmsArea();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        if (entity.getId() == null) {
             throw new BizException("缺少库区ID");
         }
-        areaService.updateById(area);
+        areaService.updateById(entity);
         return Result.ok();
     }
 
@@ -228,23 +233,25 @@ public class BasLocationController {
     @OperationLog("新增库位")
     @RequireRole({"ADMIN", "MANAGER"})
     @PostMapping("/add")
-    public Result<Void> addLocation(@RequestBody WmsLocation location) {
-        if (location.getAreaId() == null) {
+    public Result<Void> addLocation(@RequestBody LocationDTO req) {
+        WmsLocation entity = new WmsLocation();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        if (entity.getAreaId() == null) {
             throw new BizException("请选择所属库区");
         }
         long count = locationService.lambdaQuery()
-                .eq(WmsLocation::getAreaId, location.getAreaId())
-                .eq(WmsLocation::getLocationCode, location.getLocationCode())
+                .eq(WmsLocation::getAreaId, entity.getAreaId())
+                .eq(WmsLocation::getLocationCode, entity.getLocationCode())
                 .count();
         if (count > 0) {
-            throw new BizException("该库区下库位编号已存在：" + location.getLocationCode());
+            throw new BizException("该库区下库位编号已存在：" + entity.getLocationCode());
         }
-        location.setId(null);
-        if (location.getStatus() == null) {
-            location.setStatus(0);
+        entity.setId(null);
+        if (entity.getStatus() == null) {
+            entity.setStatus(0);
         }
-        parsePosFromCode(location);
-        locationService.save(location);
+        parsePosFromCode(entity);
+        locationService.save(entity);
         return Result.ok();
     }
 
@@ -252,12 +259,14 @@ public class BasLocationController {
     @OperationLog("编辑库位")
     @RequireRole({"ADMIN", "MANAGER"})
     @PutMapping("/update")
-    public Result<Void> updateLocation(@RequestBody WmsLocation location) {
-        if (location.getId() == null) {
+    public Result<Void> updateLocation(@RequestBody LocationDTO req) {
+        WmsLocation entity = new WmsLocation();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        if (entity.getId() == null) {
             throw new BizException("缺少库位ID");
         }
-        parsePosFromCode(location);
-        locationService.updateById(location);
+        parsePosFromCode(entity);
+        locationService.updateById(entity);
         return Result.ok();
     }
 

@@ -39,6 +39,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import com.wms.dto.request.*;
 
 /**
  * AGV 搬运任务（v2.0 WCS-AGV 扩展）
@@ -90,16 +91,18 @@ public class AgvTaskController {
     @OperationLog("手动创建AGV任务")
     @RequireRole({"ADMIN", "DISPATCHER"})
     @PostMapping("/create")
-    public Result<String> create(@RequestBody WmsAgvTask dto) {
+    public Result<String> create(@RequestBody AgvTaskCreateDTO req) {
+        WmsAgvTask entity = new WmsAgvTask();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
         if (!engine.isEnabled()) {
             throw new BizException("AGV 调度已关闭（agv.enabled=false）");
         }
-        if (StrUtil.isBlank(dto.getTaskType())) {
+        if (StrUtil.isBlank(entity.getTaskType())) {
             throw new BizException("请选择任务类型");
         }
-        WmsAgvTask task = engine.createTask(dto.getTaskType(), null, dto.getMaterialId(),
-                dto.getFromLocationId(), dto.getToLocationId(),
-                dto.getPriority() != null && dto.getPriority() == 1 ? 1 : 0);
+        WmsAgvTask task = engine.createTask(entity.getTaskType(), null, entity.getMaterialId(),
+                entity.getFromLocationId(), entity.getToLocationId(),
+                entity.getPriority() != null && entity.getPriority() == 1 ? 1 : 0);
         return Result.ok(task.getTaskNo());
     }
 

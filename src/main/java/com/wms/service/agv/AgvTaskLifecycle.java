@@ -9,7 +9,9 @@ import com.wms.service.WmsAgvLogService;
 import com.wms.service.WmsAgvTaskService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import com.wms.common.Tx;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -123,14 +125,15 @@ public class AgvTaskLifecycle {
         }
     }
 
-    /** 任务状态变更 + 转换校验 + 日志 + 推送 */
+    /** 任务状态变更 + 转换校验 + 日志（一个短事务），推送放到提交之后 */
+    @Transactional
     public void changeTaskStatus(WmsAgvTask task, int newStatus, String logContent) {
         assertTransition(task, newStatus);
         task.setStatus(newStatus);
         taskService.updateById(task);
         writeLog(task.getAgvId(), task.getId(), "状态变更",
                 "任务「" + task.getTaskNo() + "」：" + logContent);
-        publisher.pushTask(task);
+        Tx.afterCommit(() -> publisher.pushTask(task));
     }
 
     // ==================== 状态推进 ====================
@@ -236,6 +239,7 @@ public class AgvTaskLifecycle {
 
     // ==================== 回收 / 释放 / 冷却 ====================
 
+    @Transactional
     public void recycleTask(WmsAgvTask task, WmsAgvDevice agv, String reason) {
         recycleTask(task, agv, reason, null);
     }
@@ -245,6 +249,7 @@ public class AgvTaskLifecycle {
      *
      * @param avoidAgvId 挡路的那台车（若有），派单时优先避开
      */
+    @Transactional
     public void recycleTask(WmsAgvTask task, WmsAgvDevice agv, String reason, Long avoidAgvId) {
         assertTransition(task, TASK_PENDING);
         persistRecycle(task, TASK_PENDING, reason);
@@ -258,11 +263,14 @@ public class AgvTaskLifecycle {
                 agv.getAgvCode() + " " + reason + "，任务「" + task.getTaskNo() + "」退回待分配（优先级 "
                         + task.getPriority() + " 保留，"
                         + (RECYCLE_COOLDOWN_MS / 1000) + " 秒内不再派给该车）");
-        publisher.pushTask(task);
-        publisher.pushAgv(agv);
+        Tx.afterCommit(() -> {
+            publisher.pushTask(task);
+            publisher.pushAgv(agv);
+        });
     }
 
     /** 释放 AGV 回空闲 */
+    @Transactional
     public void freeAgv(Long agvId) {
         if (agvId == null) {
             return;
@@ -271,7 +279,7 @@ public class AgvTaskLifecycle {
         if (agv != null && agv.getStatus() == AGV_RUNNING) {
             agv.setStatus(AGV_IDLE);
             deviceService.updateById(agv);
-            publisher.pushAgv(agv);
+            Tx.afterCommit(() -> publisher.pushAgv(agv));
         }
     }
 
@@ -320,6 +328,7 @@ public class AgvTaskLifecycle {
      * <p>MyBatis-Plus 的 {@code updateById} 默认跳过 null 字段，所以必须用
      * {@code LambdaUpdateWrapper} 显式 {@code set(col, null)}。
      */
+    @Transactional
     public void persistRecycle(WmsAgvTask task, int status, String errorMsg) {
         task.setStatus(status);
         task.setAgvId(null);
@@ -347,7 +356,7 @@ public class AgvTaskLifecycle {
 
     public void writeTaskLog(WmsAgvTask task, String logType, String content) {
         writeLog(task.getAgvId(), task.getId(), logType, content);
-        publisher.pushTask(task);
+        Tx.afterCommit(() -> publisher.pushTask(task));
     }
 
     public void writeLog(Long agvId, Long taskId, String logType, String content) {

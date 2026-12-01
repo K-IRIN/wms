@@ -18,6 +18,10 @@ if (-not $env:DB_PASSWORD -or -not $env:JWT_SECRET) {
     throw "缺少 DB_PASSWORD / JWT_SECRET。请在 $secrets 中设置（模板见 .tmp\README-secrets.md）"
 }
 
+# 布局：本地库已迁移到 v4 坐标，默认按 v4 启动（可覆盖，v1 用于回滚）
+if (-not $env:WMS_AGV_LAYOUT) { $env:WMS_AGV_LAYOUT = 'v4' }
+Write-Host "[backend] AGV 布局：$env:WMS_AGV_LAYOUT" -ForegroundColor Cyan
+
 $logDir = Join-Path $root 'logs'
 if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
 $logFile = Join-Path $logDir 'backend.out.log'

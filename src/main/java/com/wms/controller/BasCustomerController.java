@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
+import com.wms.dto.request.*;
 
 /**
  * 客户管理：CRUD + 状态管理（停用而非删除）+ Excel 导入导出
@@ -75,13 +76,15 @@ public class BasCustomerController {
     @OperationLog("新增客户")
     @RequireRole({"ADMIN", "MANAGER"})
     @PostMapping("/add")
-    public Result<Void> add(@RequestBody WmsCustomer customer) {
-        checkCodeUnique(customer.getCustomerCode(), null);
-        customer.setId(null);
-        if (customer.getStatus() == null) {
-            customer.setStatus(1);
+    public Result<Void> add(@RequestBody CustomerDTO req) {
+        WmsCustomer entity = new WmsCustomer();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        checkCodeUnique(entity.getCustomerCode(), null);
+        entity.setId(null);
+        if (entity.getStatus() == null) {
+            entity.setStatus(1);
         }
-        customerService.save(customer);
+        customerService.save(entity);
         return Result.ok();
     }
 
@@ -89,12 +92,14 @@ public class BasCustomerController {
     @OperationLog("编辑客户")
     @RequireRole({"ADMIN", "MANAGER"})
     @PutMapping("/update")
-    public Result<Void> update(@RequestBody WmsCustomer customer) {
-        if (customer.getId() == null) {
+    public Result<Void> update(@RequestBody CustomerDTO req) {
+        WmsCustomer entity = new WmsCustomer();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        if (entity.getId() == null) {
             throw new BizException("缺少客户ID");
         }
-        checkCodeUnique(customer.getCustomerCode(), customer.getId());
-        customerService.updateById(customer);
+        checkCodeUnique(entity.getCustomerCode(), entity.getId());
+        customerService.updateById(entity);
         return Result.ok();
     }
 

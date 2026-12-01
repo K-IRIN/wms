@@ -36,6 +36,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import com.wms.dto.request.*;
 
 /**
  * AGV 设备档案管理（v2.0 WCS-AGV 扩展）
@@ -191,27 +192,29 @@ public class AgvDeviceController {
     @OperationLog("新增AGV设备")
     @RequireRole({"ADMIN", "MAINTENANCE"})
     @PostMapping("/add")
-    public Result<Void> add(@RequestBody WmsAgvDevice device) {
-        checkCodeUnique(device.getAgvCode(), null);
-        device.setId(null);
-        if (device.getBattery() == null) {
-            device.setBattery(100);
+    public Result<Void> add(@RequestBody AgvDeviceDTO req) {
+        WmsAgvDevice entity = new WmsAgvDevice();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        checkCodeUnique(entity.getAgvCode(), null);
+        entity.setId(null);
+        if (entity.getBattery() == null) {
+            entity.setBattery(100);
         }
-        if (device.getStatus() == null) {
-            device.setStatus(STATUS_IDLE);
+        if (entity.getStatus() == null) {
+            entity.setStatus(STATUS_IDLE);
         }
-        if (device.getEnabled() == null) {
-            device.setEnabled(1);
+        if (entity.getEnabled() == null) {
+            entity.setEnabled(1);
         }
         // 初始位置默认放在待命区
-        if (device.getPosX() == null) {
-            device.setPosX(device.getHomeX() == null ? 0 : device.getHomeX());
+        if (entity.getPosX() == null) {
+            entity.setPosX(entity.getHomeX() == null ? 0 : entity.getHomeX());
         }
-        if (device.getPosY() == null) {
-            device.setPosY(device.getHomeY() == null ? 0 : device.getHomeY());
+        if (entity.getPosY() == null) {
+            entity.setPosY(entity.getHomeY() == null ? 0 : entity.getHomeY());
         }
-        deviceService.save(device);
-        writeLog(device.getId(), "状态变更", "设备建档，编号 " + device.getAgvCode());
+        deviceService.save(entity);
+        writeLog(entity.getId(), "状态变更", "设备建档，编号 " + entity.getAgvCode());
         return Result.ok();
     }
 
@@ -219,15 +222,17 @@ public class AgvDeviceController {
     @OperationLog("编辑AGV设备")
     @RequireRole({"ADMIN", "MAINTENANCE"})
     @PutMapping("/update")
-    public Result<Void> update(@RequestBody WmsAgvDevice device) {
-        if (device.getId() == null) {
+    public Result<Void> update(@RequestBody AgvDeviceDTO req) {
+        WmsAgvDevice entity = new WmsAgvDevice();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        if (entity.getId() == null) {
             throw new BizException("缺少设备ID");
         }
-        checkCodeUnique(device.getAgvCode(), device.getId());
+        checkCodeUnique(entity.getAgvCode(), entity.getId());
         // 运行状态、电量由调度引擎维护，不允许手工改
-        device.setStatus(null);
-        device.setBattery(null);
-        deviceService.updateById(device);
+        entity.setStatus(null);
+        entity.setBattery(null);
+        deviceService.updateById(entity);
         return Result.ok();
     }
 

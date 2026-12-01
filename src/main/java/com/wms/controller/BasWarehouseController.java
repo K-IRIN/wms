@@ -24,6 +24,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import com.wms.dto.request.*;
 
 /**
  * 仓库管理：分页查询、新增、编辑、删除、启停
@@ -65,13 +66,15 @@ public class BasWarehouseController {
     @OperationLog("新增仓库")
     @RequireRole({"ADMIN", "MANAGER"})
     @PostMapping("/add")
-    public Result<Void> add(@RequestBody WmsWarehouse warehouse) {
-        checkCodeUnique(warehouse.getWarehouseCode(), null);
-        warehouse.setId(null);
-        if (warehouse.getStatus() == null) {
-            warehouse.setStatus(1);
+    public Result<Void> add(@RequestBody WarehouseDTO req) {
+        WmsWarehouse entity = new WmsWarehouse();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        checkCodeUnique(entity.getWarehouseCode(), null);
+        entity.setId(null);
+        if (entity.getStatus() == null) {
+            entity.setStatus(1);
         }
-        warehouseService.save(warehouse);
+        warehouseService.save(entity);
         return Result.ok();
     }
 
@@ -79,12 +82,14 @@ public class BasWarehouseController {
     @OperationLog("编辑仓库")
     @RequireRole({"ADMIN", "MANAGER"})
     @PutMapping("/update")
-    public Result<Void> update(@RequestBody WmsWarehouse warehouse) {
-        if (warehouse.getId() == null) {
+    public Result<Void> update(@RequestBody WarehouseDTO req) {
+        WmsWarehouse entity = new WmsWarehouse();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        if (entity.getId() == null) {
             throw new BizException("缺少仓库ID");
         }
-        checkCodeUnique(warehouse.getWarehouseCode(), warehouse.getId());
-        warehouseService.updateById(warehouse);
+        checkCodeUnique(entity.getWarehouseCode(), entity.getId());
+        warehouseService.updateById(entity);
         return Result.ok();
     }
 
