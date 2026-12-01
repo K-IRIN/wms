@@ -3,8 +3,18 @@ import { useUserStore } from '../store/user'
 
 // 静态路由：登录、注册（无需权限）
 const staticRoutes = [
+  // 占位路由：动态路由注册前访问 "/" 不再触发 VUE_ROUTER_R0004（注册后会被菜单路由覆盖）
+  { path: '/', name: 'RootPlaceholder', redirect: () => (localStorage.getItem('wms-token') ? '/dashboard' : '/login') },
   { path: '/login', name: 'Login', component: () => import('../views/login/index.vue'), meta: { title: '登录' } },
   { path: '/register', name: 'Register', component: () => import('../views/register/index.vue'), meta: { title: '注册' } },
+  // 兜底占位：动态路由注册前，任何深链接都有匹配路由，避免 VUE_ROUTER_R0004 首次告警；
+  // 动态路由注册完成后 removeRoute('BootFallback') 再挂真正的 404 兜底。
+  {
+    path: '/:pathMatch(.*)*',
+    name: 'BootFallback',
+    component: () => import('../views/loading.vue'),
+    meta: { title: '加载中' }
+  },
   // 阶段 9.5：AGV 实时大屏（独立页面，不经侧边栏布局）。只要求登录、不限角色——
   // 访客 GUEST 也能看大屏，但写操作仍由各接口的 @RequireRole 拦截。
   {
@@ -105,9 +115,11 @@ router.beforeEach(async (to) => {
   // 首次进入：注册动态路由后重定向，让新路由生效
   if (!dynamicRegistered) {
     buildRoutes(store.menus).forEach((r) => router.addRoute(r))
+    if (router.hasRoute('BootFallback')) router.removeRoute('BootFallback')
     router.addRoute({ path: '/:pathMatch(.*)*', redirect: '/' })
     dynamicRegistered = true
-    return to.fullPath
+    // 用新路由表重新解析当前地址（replace 不再新增历史记录）
+    return { path: to.path, query: to.query, hash: to.hash, replace: true }
   }
   return true
 })

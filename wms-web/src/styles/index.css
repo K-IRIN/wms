@@ -260,3 +260,14 @@ body,
     display: none !important;
   }
 }
+
+
+/* P1-4：el-select 下拉浮层不透明并置顶，避免与弹窗内下方输入框重叠时出现“穿透”观感 */
+.el-popper.wms-select-popper {
+  z-index: 3000 !important;
+  background: #fff !important;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12) !important;
+}
+.el-popper.wms-select-popper .el-select-dropdown__item {
+  background: #fff;
+}

@@ -1,6 +1,7 @@
 package com.wms.entity;
 
 import com.baomidou.mybatisplus.annotation.IdType;
+import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
@@ -31,6 +32,10 @@ public class WmsLocation implements Serializable {
 
     /** 可存放物料类型 */
     private String goodsType;
+
+    /** 推荐结果标记：exact=类型匹配 / zone=不限类型 / other=其他区域，仅供上架推荐展示，不落库 */
+    @TableField(exist = false)
+    private String matchType;
 
     /** 状态：0空闲 1占用 2禁用 */
     private Integer status;

@@ -74,14 +74,14 @@
         <el-row :gutter="10">
           <el-col :span="8">
             <el-form-item label="供应商" required>
-              <el-select v-model="form.supplierId" filterable style="width: 100%">
+              <el-select v-model="form.supplierId" filterable popper-class="wms-select-popper" style="width: 100%">
                 <el-option v-for="s in suppliers" :key="s.id" :label="s.supplierName" :value="s.id" />
               </el-select>
             </el-form-item>
           </el-col>
           <el-col :span="8">
             <el-form-item label="入库仓库" required>
-              <el-select v-model="form.warehouseId" style="width: 100%">
+              <el-select v-model="form.warehouseId" popper-class="wms-select-popper" style="width: 100%">
                 <el-option v-for="w in warehouses" :key="w.id" :label="w.warehouseName" :value="w.id" />
               </el-select>
             </el-form-item>
@@ -109,7 +109,7 @@
       <el-table :data="form.items" border size="small">
         <el-table-column label="物料" min-width="220">
           <template #default="{ row }">
-            <el-select v-model="row.materialId" filterable placeholder="选择物料" style="width: 100%"
+            <el-select v-model="row.materialId" filterable popper-class="wms-select-popper" placeholder="选择物料" style="width: 100%"
               @change="onMaterialChange(row)">
               <el-option v-for="m in materials" :key="m.id" :label="`${m.materialCode} ${m.materialName}`" :value="m.id" />
             </el-select>
@@ -237,10 +237,13 @@
     <el-dialog v-model="shelfVisible" title="选择上架库位" width="440px" destroy-on-close>
       <p style="margin-top: 0">{{ currentItem?.materialName }} × {{ currentItem?.quantity }}</p>
       <template v-if="recommended.length">
-        <p style="color: #67c23a; font-size: 13px">✨ 智能推荐（空闲且类型匹配）：</p>
+        <p style="color: #67c23a; font-size: 13px">✨ 智能推荐（优先类型匹配，其次不限类型）：</p>
         <el-radio-group v-model="shelfForm.locationId" style="display: flex; flex-direction: column; gap: 6px">
           <el-radio v-for="l in recommended" :key="l.id" :value="l.id" border size="small">
-            {{ l.locationCode }}（容量 {{ l.capacity ?? '—' }} {{ l.goodsType || '不限类型' }}）
+            {{ l.locationCode }}（容量 {{ l.capacity ?? '—' }}·{{ l.goodsType || '不限类型' }}）
+            <el-tag v-if="l.matchType === 'exact'" size="small" type="success">类型匹配</el-tag>
+            <el-tag v-else-if="l.matchType === 'zone'" size="small" type="info">不限类型</el-tag>
+            <el-tag v-else size="small" type="warning">其他区域</el-tag>
           </el-radio>
         </el-radio-group>
       </template>
@@ -380,7 +383,11 @@ async function onScan() {
 
 async function save() {
   if (!form.supplierId || !form.warehouseId || !form.orderDate) {
-    ElMessage.warning('请完整选择供应商、仓库和日期')
+    const missing = []
+    if (!form.supplierId) missing.push('供应商')
+    if (!form.warehouseId) missing.push('入库仓库')
+    if (!form.orderDate) missing.push('入库日期')
+    ElMessage.warning('请选择' + missing.join('、'))
     return
   }
   const items = form.items.filter((i) => i.materialId)

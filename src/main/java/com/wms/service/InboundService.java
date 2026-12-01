@@ -256,14 +256,22 @@ public class InboundService {
                 .in(WmsLocation::getAreaId, areaIds)
                 .eq(WmsLocation::getStatus, 0)
                 .orderByAsc(WmsLocation::getId).list();
-        // 类型匹配（goodsType 为空表示不限）优先，其次按编号排序
+        // 三段排序：类型完全匹配 > 不限类型（同区通用位）> 其他类型；并给前端标记 matchType
         String cn = categoryName;
+        free.forEach(loc -> {
+            if (StrUtil.isBlank(loc.getGoodsType())) {
+                loc.setMatchType("zone");
+            } else if (cn != null && loc.getGoodsType().equals(cn)) {
+                loc.setMatchType("exact");
+            } else {
+                loc.setMatchType("other");
+            }
+        });
+        java.util.Map<String, Integer> rank = java.util.Map.of("exact", 0, "zone", 1, "other", 2);
         return free.stream()
-                .sorted((a, b) -> {
-                    boolean ma = StrUtil.isBlank(a.getGoodsType()) || a.getGoodsType().equals(cn);
-                    boolean mb = StrUtil.isBlank(b.getGoodsType()) || b.getGoodsType().equals(cn);
-                    return Boolean.compare(!ma, !mb);
-                })
+                .sorted(java.util.Comparator
+                        .comparingInt((WmsLocation l) -> rank.getOrDefault(l.getMatchType(), 9))
+                        .thenComparing(WmsLocation::getId))
                 .limit(5).collect(Collectors.toList());
     }
 
