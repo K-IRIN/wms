@@ -107,6 +107,9 @@ def allow(k, fx, fy, tx, ty):
     if f in (AISLE, PARK, CHARGE, DOCK, WAIT) and t == RING:
         return fx == tx and ((fy == 2 and ty == 1) or (fy == H - 3 and ty == H - 2))
     if f in (AISLE, DOCK, WAIT, PARK, CHARGE) and t in (AISLE, DOCK, WAIT, PARK, CHARGE):
+        # 主走廊定向：y=6 只东行、y=7 只西行（减少对头；只动这两行，不碰月台/等待位规则）
+        if f == AISLE and t == AISLE and fy in (6, 7) and ty == fy and tx != fx:
+            return tx == fx + 1 if fy == 6 else tx == fx - 1
         return True
     # 货架：巷道可进出，块内只许向东
     if f == AISLE and t == RACK:

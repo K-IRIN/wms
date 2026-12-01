@@ -119,7 +119,21 @@ def apply_reset():
     for s in stmts:
         mysql(s)
     reset_inventory_for_free_racks()
+    reconcile_location_status()
     reset_devices()
+
+
+def reconcile_location_status():
+    """库位状态回写：有货=1、无货=0（status=2 锁定不动）。
+
+    验收脚本与日常使用都会把「货清空了但 status 仍是 1」的库位留在库里，
+    导致上架时提示“没有空闲库位”、阶段 8 找不到可移库的目标位。
+    """
+    mysql(
+        "UPDATE wms_location l SET l.status = CASE WHEN EXISTS ("
+        "  SELECT 1 FROM wms_inventory i WHERE i.location_id = l.id AND i.quantity > 0"
+        ") THEN 1 ELSE 0 END "
+        "WHERE l.location_code LIKE 'A02-%%' AND l.status <> 2")
 
 
 def reset_inventory_for_free_racks(need=12):
