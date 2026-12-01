@@ -46,12 +46,19 @@ def build():
         for x in (x0, x0 + 1):
             for y in range(y0, y0 + 3):
                 k[(x, y)] = RACK
-    # 停车带两行 + 充电位
+    # 停车带：y=11 整行 16 格；y=12 只放在"正上方是巷道"的列，
+    # 否则车停在货架列背面（x=6/7/11/12）时三面被占、无出口，整条停车行会被顶死。
+    PARK_ROW2 = (4, 5, 8, 9, 10, 13, 14, 15)
     for x in range(2, 18):
         k[(x, 11)] = PARK
+    for x in PARK_ROW2:
         k[(x, 12)] = PARK
-    for x in range(2, 6):
+    # 充电位放在无上方直通口的列，只能经 y=11 停车行进出
+    for x in (2, 3, 6, 7):
         k[(x, 12)] = CHARGE
+    # (2,11)/(17,11) 被月台排队位占用，补两格凑满 24 个车位
+    for x in (16, 17):
+        k[(x, 12)] = PARK
     # 月台 + 排队位（x=2 西侧 / x=17 东侧）
     for y in (3, 5, 8, 10):
         k[(2, y)] = DOCK
@@ -190,17 +197,24 @@ def main():
         print("  -", p)
     if "--emit" in sys.argv and not problems:
         os.makedirs("src/main/resources/agv", exist_ok=True)
+        edge_list = []
+        for (fx, fy) in cells:
+            for dx, dyy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                tx, ty = fx + dx, fy + dyy
+                if (tx, ty) in k and allow(k, fx, fy, tx, ty):
+                    edge_list.append([fx, fy, tx, ty])
         data = {"width": W, "height": H, "mode": "v4",
                 "cells": [{"x": x, "y": y, "kind": k[(x, y)]} for (x, y) in cells],
                 "docks": [{"x": x, "y": y} for (x, y) in docks],
                 "parking": [{"x": x, "y": y} for (x, y) in parks],
                 "chargers": [{"x": x, "y": y} for (x, y) in charges],
+                "edges": edge_list,
                 "stats": {"cells": len(drivable), "ring": len(rings), "aisle": len(aisles),
                           "rack": len(racks), "dock": len(docks), "wait": len(waits),
                           "parking": len(parks), "charger": len(charges)}}
         with open("src/main/resources/agv/layout-v4.json", "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
-        print("emit: src/main/resources/agv/layout-v4.json")
+        print(f"emit: src/main/resources/agv/layout-v4.json ({len(edge_list)} edges)")
     return 0 if not problems else 1
 
 
