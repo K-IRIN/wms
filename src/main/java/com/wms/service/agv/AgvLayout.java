@@ -30,6 +30,7 @@ public class AgvLayout {
     public static final String V1 = "v1";
     public static final String V2 = "v2";
     public static final String V3 = "v3";
+    public static final String V4 = "v4";
 
     private final String mode;
     private final ObjectMapper objectMapper;
@@ -44,6 +45,7 @@ public class AgvLayout {
     private final Map<String, int[]> dockWait = new HashMap<>();
     private final Set<String> gates = new HashSet<>();
     private final Set<String> ringCells = new HashSet<>();
+    private final Set<String> edgeKeys = new HashSet<>();
     private final Map<Integer, Set<String>> aisleCells = new HashMap<>();
     private final Map<String, Integer> rackBlock = new HashMap<>();
     private final Map<Integer, Set<String>> rackBlockCells = new HashMap<>();
@@ -56,13 +58,15 @@ public class AgvLayout {
 
     @PostConstruct
     public void load() {
-        if (!V2.equals(mode) && !V3.equals(mode)) {
+        if (!V2.equals(mode) && !V3.equals(mode) && !V4.equals(mode)) {
             enabled = false;
             log.info("AGV 布局：v1（旧坐标规则，wms.agv.layout={}）", mode);
             return;
         }
         boolean v3 = V3.equals(mode);
-        ClassPathResource res = new ClassPathResource(v3 ? "agv/layout-v3.json" : "agv/layout-v2.json");
+        boolean v4 = V4.equals(mode);
+        ClassPathResource res = new ClassPathResource(v3 ? "agv/layout-v3.json"
+                : v4 ? "agv/layout-v4.json" : "agv/layout-v2.json");
         try (InputStream in = res.getInputStream()) {
             JsonNode root = objectMapper.readTree(in);
             width = root.path("width").asInt(18);
@@ -111,6 +115,12 @@ public class AgvLayout {
                     String[] xy = e.getKey().split(",");
                     aisleCells.computeIfAbsent(Integer.parseInt(xy[0]), k -> new HashSet<>())
                             .add(e.getKey());
+                }
+            }
+            for (JsonNode e : root.path("edges")) {
+                if (e.size() >= 4) {
+                    edgeKeys.add(e.get(0).asInt() + "," + e.get(1).asInt()
+                            + ">" + e.get(2).asInt() + "," + e.get(3).asInt());
                 }
             }
             ringMaxOccupancy = Math.max(1, (int) Math.floor(ringCells.size() * 0.6));
@@ -187,6 +197,9 @@ public class AgvLayout {
         }
         String from = kind(fx, fy);
         String to = kind(tx, ty);
+        if (V4.equals(mode)) {
+            return edgeKeys.contains(fx + "," + fy + ">" + tx + "," + ty);
+        }
         if (V3.equals(mode)) {
             return allowV3(fx, fy, tx, ty, from, to);
         }
