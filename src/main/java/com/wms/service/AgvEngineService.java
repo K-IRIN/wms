@@ -395,7 +395,7 @@ public class AgvEngineService {
         List<WmsAgvDevice> idleAgvs = deviceService.lambdaQuery()
                 .eq(WmsAgvDevice::getEnabled, 1)
                 .eq(WmsAgvDevice::getStatus, AGV_IDLE)
-                .gt(WmsAgvDevice::getBattery, MIN_ASSIGN_BATTERY)
+                .ge(WmsAgvDevice::getBattery, MIN_ASSIGN_BATTERY)
                 .list();
         // 各车累计完成单数：负载惩罚策略要用（阶段 5.3）
         Map<Long, Long> loadMap = completedLoadMap();
@@ -1816,7 +1816,7 @@ public class AgvEngineService {
         List<WmsAgvDevice> lowBattery = deviceService.lambdaQuery()
                 .eq(WmsAgvDevice::getEnabled, 1)
                 .eq(WmsAgvDevice::getStatus, AGV_IDLE)
-                .le(WmsAgvDevice::getBattery, AUTO_CHARGE_BATTERY)
+                .le(WmsAgvDevice::getBattery, MIN_ASSIGN_BATTERY)
                 .list();
         for (WmsAgvDevice agv : lowBattery) {
             agv.setStatus(AGV_CHARGING);
@@ -2193,7 +2193,7 @@ public class AgvEngineService {
         WmsAgvDevice agv = mustExist(agvId);
         int target = Math.max(0, Math.min(100, battery));
         agv.setBattery(target);
-        if (agv.getStatus() == AGV_IDLE && target <= AUTO_CHARGE_BATTERY) {
+        if (agv.getStatus() == AGV_IDLE && target <= MIN_ASSIGN_BATTERY) {
             // 空闲且低电：直接进入充电，避免下一 tick 才生效
             agv.setStatus(AGV_CHARGING);
             writeLog(agvId, null, "充电", agv.getAgvCode() + " 低电自动开始充电（模拟耗电至 " + target + "%）");
