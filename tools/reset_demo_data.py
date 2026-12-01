@@ -254,7 +254,7 @@ def main():
         and after["启用AGV"] == 8
         and after["任务数"] == 0
     )
-    print("\n结论：%s" % ("✅ 演示数据已就绪" if ok else "⚠️ 仍有指标不达标，见上表"))
+    print("\n结论：%s" % ("OK 演示数据已就绪" if ok else "WARN 仍有指标不达标，见上表"))
     return 0 if ok else 1
 
 

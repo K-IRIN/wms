@@ -254,7 +254,7 @@ def main():
     record(src is not None, "没有足够库存做移库并发用例")
     if src:
         sloc, smat = src.get("locationId"), src.get("materialId")
-        used = set((r.get("locationId"), r.get("materialId")) for r in rows)
+        used = set((r.get("locationId"), r.get("materialId")) for r in rows if (r.get("quantity") or 0) > 0)
         locs = A.request("GET", "/base/location/all?warehouseId=%s" % WH, token=token)
         tloc = None
         for loc in (locs.get("data") or []):

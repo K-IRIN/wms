@@ -6,6 +6,9 @@ import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -16,45 +19,66 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * 阶段 9.5：慢客户端保护。
+ * P2-2：每会话有界队列的慢客户端保护。
  *
- * <p>压测时发现，一个不读 socket 的客户端会让 {@code sendMessage} 长时间阻塞，
- * 进而拖慢广播线程。这里用"发送耗时 3s"的会话模拟这种客户端，验证：
- * 超过 2s 的会话会被摘除并主动关闭，且发送方不会抛出异常。
+ * <p>发送改为"tick 线程只入队、每会话独立线程写 socket"后：
+ * <ul>
+ *   <li>写 socket 抛异常 → 会话被摘除并关闭，sendRaw 本身不抛；</li>
+ *   <li>客户端不读导致积压超过 {@link AgvWebSocketHandler#SESSION_QUEUE_CAP} 条 → 直接关闭并计入 droppedSessions。</li>
+ * </ul>
  */
 class WebSocketSlowClientTest {
 
-    @Test
-    void slowSessionIsDroppedAndClosedAfterSendTimeout() throws Exception {
-        WebSocketSession raw = mock(WebSocketSession.class);
-        when(raw.getId()).thenReturn("slow-1");
-        when(raw.isOpen()).thenReturn(true);
-        doAnswer(inv -> {
-            Thread.sleep(3000);
-            return null;
-        }).when(raw).sendMessage(any(TextMessage.class));
-
-        AgvWebSocketHandler handler = new AgvWebSocketHandler(new ObjectMapper());
-        handler.afterConnectionEstablished(raw);
-        assertEquals(1, handler.onlineCount());
-
-        long begin = System.currentTimeMillis();
-        assertDoesNotThrow(() -> handler.sendRaw("{\"type\":\"agv\",\"data\":{}}"));
-        long cost = System.currentTimeMillis() - begin;
-
-        assertTrue(cost >= 2500, "应观察到大致的发送阻塞，实际 " + cost + "ms");
-        assertEquals(0, handler.onlineCount(), "慢客户端应从在线集合摘除");
-        verify(raw).close(CloseStatus.SESSION_NOT_RELIABLE);
+    /** 轮询等待条件成立，最多 5s（异步发送线程需要时间） */
+    private static void await(java.util.function.BooleanSupplier cond, String message) {
+        long deadline = System.currentTimeMillis() + 5000;
+        while (System.currentTimeMillis() < deadline) {
+            if (cond.getAsBoolean()) {
+                return;
+            }
+            try {
+                Thread.sleep(20);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        assertTrue(cond.getAsBoolean(), message);
     }
 
     @Test
-    void brokenSessionDoesNotThrow() {
+    void brokenSessionIsDroppedWithoutThrowing() {
         WebSocketSession raw = mock(WebSocketSession.class);
         when(raw.getId()).thenReturn("broken-1");
         when(raw.isOpen()).thenReturn(true);
         try {
             doAnswer(inv -> {
-                throw new IllegalStateException("Message will not be sent because the WebSocket session has been closed");
+                throw new IllegalStateException(
+                        "Message will not be sent because the WebSocket session has been closed");
+            }).when(raw).sendMessage(any(TextMessage.class));
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+
+        AgvWebSocketHandler handler = new AgvWebSocketHandler(new ObjectMapper());
+        handler.afterConnectionEstablished(raw);
+        assertEquals(1, handler.onlineCount());
+
+        assertDoesNotThrow(() -> handler.sendRaw("{\"type\":\"agv\",\"data\":{}}"));
+        await(() -> handler.onlineCount() == 0, "发送失败的会话应从在线集合摘除");
+    }
+
+    @Test
+    void sessionIsClosedWhenQueueOverflows() {
+        WebSocketSession raw = mock(WebSocketSession.class);
+        when(raw.getId()).thenReturn("stuck-1");
+        when(raw.isOpen()).thenReturn(true);
+        CountDownLatch blocking = new CountDownLatch(1);
+        try {
+            // 第一条消息就让发送线程卡住，后续消息全部堆在队列里
+            doAnswer(inv -> {
+                blocking.await(10, TimeUnit.SECONDS);
+                return null;
             }).when(raw).sendMessage(any(TextMessage.class));
         } catch (Exception e) {
             throw new AssertionError(e);
@@ -63,7 +87,19 @@ class WebSocketSlowClientTest {
         AgvWebSocketHandler handler = new AgvWebSocketHandler(new ObjectMapper());
         handler.afterConnectionEstablished(raw);
 
-        assertDoesNotThrow(() -> handler.sendRaw("{\"type\":\"agv\",\"data\":{}}"));
-        assertEquals(0, handler.onlineCount());
+        // 1 条被发送线程取走，其余 64 条填满队列，第 66 条触发关闭
+        int total = AgvWebSocketHandler.SESSION_QUEUE_CAP + 2;
+        for (int i = 0; i < total; i++) {
+            handler.sendRaw("{\"type\":\"agv\",\"n\":" + i + "}");
+        }
+
+        await(() -> handler.onlineCount() == 0, "队列满后会话应被服务端关闭");
+        assertEquals(1, handler.droppedSessions(), "应计一次积压关闭");
+        blocking.countDown();
+        try {
+            verify(raw).close(CloseStatus.SESSION_NOT_RELIABLE);
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
     }
 }

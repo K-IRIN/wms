@@ -115,6 +115,9 @@ public class AgvEngineService {
     /** 阻塞格封锁时长（毫秒），阶段 4.4：格子级障碍 10 秒 */
     private static final long BLOCK_MS = 10_000L;
     /** 等待/阻塞超过该时长后重规划或回收任务（毫秒） */
+    /** 门区排队的最长等待：超过后不再无限等门，转入重规划/回收 */
+    private static final long DOCK_WAIT_MAX_MS = 90_000L;
+
     private static final long WAIT_REPLAN_MS = 10_000L;
     /** 单 tick 最多累计的移动格数上限 */
     private static final double MAX_ACC = 2.0;
@@ -1099,8 +1102,10 @@ public class AgvEngineService {
         if (waited < WAIT_REPLAN_MS) {
             return;
         }
-        // P0-1：只有“门区被别的车占着”才算排队；门区空着仍不可达则继续走回收流程
-        if (dockAreaBusy(agv, task)) {
+        // P0-1：只有“门区被别的车占着”才算排队；门区空着仍不可达则继续走回收流程。
+        // 但排队必须有上限：门区被别人长期占死时，超过 DOCK_WAIT_MAX_MS 仍要走升级流程，
+        // 否则"排队"会变成无限等待（实测出现过 180s 不动的任务）。
+        if (dockAreaBusy(agv, task) && waited < DOCK_WAIT_MAX_MS) {
             clearPath(agv.getId());
             return;
         }

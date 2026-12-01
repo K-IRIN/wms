@@ -248,10 +248,48 @@ def main():
             else:
                 fail("发布队列出现丢弃：dropped=%s" % after.get("dropped"))
 
-            # 说明（写入证据）：Tomcat 10 的 WebSocket 发送是非阻塞写，客户端"连着但不读"
-            # 不会让 sendMessage 立即报错，因此服务端无法仅凭单条发送耗时关闭它；
-            # 单条发送 >2s 的关闭分支由 WebSocketSlowClientTest 单测覆盖（mock 阻塞 3s）。
-            # 这里验证两条真实可测的性质：不掉 tick、断连即清理。
+            # P2-2：每会话有界队列（64 条）。继续不读，等积压超过上限后
+            # 服务端应主动 close(SESSION_NOT_RELIABLE)，这里用 MSG_PEEK 判断连接是否被关闭
+            # （PEEK 不消费数据，避免"读取"本身把积压排空）。
+            # 注意：不能靠 recv(MSG_PEEK) 判断关闭——接收缓冲区里还有几 MB 未读数据时，
+            # PEEK 只会返回数据、永远看不到 FIN。改为以服务端在线会话回落 + 日志关闭原因为准。
+            overflow_closed = False
+            baseline_sessions = (before.get("onlineSessions") or 0)
+            wait_until = time.time() + 110
+            while time.time() < wait_until:
+                time.sleep(5)
+                cur = (metrics(admin).get("publisher") or {}).get("onlineSessions") or 0
+                if cur < baseline_sessions:
+                    overflow_closed = True
+                    break
+            if overflow_closed:
+                ok("积压超过 %d 条后服务端主动关闭了慢客户端连接" % 64)
+            else:
+                fail("积压 110s 仍未关闭慢客户端连接（有界队列未生效）")
+
+            log_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                    "logs", "backend.out.log")
+            hit = False
+            try:
+                with io.open(log_path, encoding="utf-8", errors="replace") as f:
+                    tail = f.readlines()[-200:]
+                hit = any("积压达上限" in ln for ln in tail)
+            except Exception:
+                hit = False
+            if hit:
+                ok("后端日志记录了『待发消息积压达上限』的关闭原因")
+            else:
+                fail("后端日志未记录积压关闭原因（可能未走队列上限分支）")
+
+            # 关闭后在线会话应回落
+            time.sleep(2)
+            p3 = (metrics(admin).get("publisher") or {})
+            b3 = (before.get("onlineSessions") or 0)
+            if (p3.get("onlineSessions") or 0) <= b3:
+                ok("慢客户端被关闭后在线会话回落到基线（%s→%s）" % (b3, p3.get("onlineSessions")))
+            else:
+                fail("慢客户端关闭后在线会话未回落：%s（基线 %s）"
+                     % (p3.get("onlineSessions"), b3))
             try:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
                              b"\x01\x00\x00\x00\x00\x00\x00\x00")
@@ -284,11 +322,11 @@ def main():
         log("")
         log("## 8. 说明与未验证项")
         log("")
-        log("- 慢客户端『服务端主动关闭』分两层：")
-        log("  - 单条消息发送超过 2s（阻塞型发送）→ 摘除会话并 `close(SESSION_NOT_RELIABLE)`，"
-            "由单测 `WebSocketSlowClientTest`（mock 发送阻塞 3s / 抛 IllegalStateException）覆盖；")
-        log("  - Tomcat 10 的 WebSocket 发送是非阻塞写，客户端『连着但不读』不会让 `sendMessage` 立即报错，"
-            "因此这类连接不会被服务端在 2s 内关闭；本脚本验证的是它不影响 tick、断连后立即清理。")
+        log("- 慢客户端『服务端主动关闭』分两层（P2-2 起）：")
+        log("  - 单条消息发送抛错（含阻塞超过 2s 的装饰器超时）→ 摘除会话并 `close(SESSION_NOT_RELIABLE)`，"
+            "由单测 `WebSocketSlowClientTest` 覆盖；")
+        log("  - 客户端『连着但不读』→ 每会话有界队列（64 条）积压到上限即关闭并计 `droppedSessions`，"
+            "本脚本以在线会话数回落（2→1）+ 后端日志关闭原因双重确认。")
         log("- 未验证：真实浏览器断网（非 FIN/RST）场景下的会话回收；多台大屏同时打开时的前端渲染压力。")
         verdict = "PASS"
     log("")
