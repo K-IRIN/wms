@@ -238,6 +238,11 @@ public class AgvEngineService {
     /** M4：上一 tick 被投放节流留下的待分配任务数（观测用） */
     private volatile int dispatchDeferred;
     /** 最近 tick 耗时（毫秒），最多保留 3600 个（1 小时） */
+    /** M4.3 诊断：破环热点的格坐标计数（临时，定位完即删）。 */
+    private final Map<String, java.util.concurrent.atomic.AtomicInteger> breakHotspots
+            = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, java.util.concurrent.atomic.AtomicInteger> breakTargets
+            = new java.util.concurrent.ConcurrentHashMap<>();
     private final ConcurrentLinkedDeque<Long> tickDurations = new ConcurrentLinkedDeque<>();
 
     public boolean isEnabled() {
@@ -319,8 +324,24 @@ public class AgvEngineService {
         map.put("dispatchPerTick", DISPATCH_PER_TICK);
         map.put("avgWaitAgvsPerTick", tickSeq.get() == 0 ? 0
                 : Math.round(waitingTickSum.get() * 100.0 / tickSeq.get()) / 100.0);
+        map.put("breakHotspots", topCells(breakHotspots, 10));
+        map.put("breakTargets", topCells(breakTargets, 10));
         map.put("publisher", publisher.stats());
         return map;
+    }
+
+    private static List<Map<String, Object>> topCells(
+            Map<String, java.util.concurrent.atomic.AtomicInteger> src, int limit) {
+        return src.entrySet().stream()
+                .sorted((a, b) -> b.getValue().get() - a.getValue().get())
+                .limit(limit)
+                .map(e -> {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("cell", e.getKey());
+                    m.put("hits", e.getValue().get());
+                    return m;
+                })
+                .collect(java.util.stream.Collectors.toList());
     }
 
     private static long percentile(long[] sorted, int p) {
@@ -1111,6 +1132,26 @@ public class AgvEngineService {
         List<Long> cycle = findCycle(waitGraph);
         if (cycle.isEmpty()) {
             return;
+        }
+        for (Long id : cycle) {
+            WmsAgvDevice member = agvById.get(id);
+            if (member != null) {
+                breakHotspots.computeIfAbsent(member.getPosX() + "," + member.getPosY(),
+                        k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+                int[] tgt = loadCellOf(taskByAgv.get(id));
+                if (tgt != null) {
+                    breakTargets.computeIfAbsent(tgt[0] + "," + tgt[1],
+                            k -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+                }
+            }
+        }
+        if (log.isWarnEnabled()) {
+            StringBuilder sb = new StringBuilder("破环 cycle=").append(cycle).append(" cells=");
+            for (Long id : cycle) {
+                WmsAgvDevice m = agvById.get(id);
+                sb.append(m == null ? "?" : m.getAgvCode() + "@" + m.getPosX() + "," + m.getPosY()).append(' ');
+            }
+            log.warn(sb.toString().trim());
         }
         Long victim = chooseVictim(cycle, agvById, taskByAgv);
         WmsAgvDevice v = agvById.get(victim);
@@ -1970,6 +2011,8 @@ public class AgvEngineService {
         pathRegistry.clearAll();
         reservations.clear();
         traffic.releaseAll();
+        breakHotspots.clear();
+        breakTargets.clear();
         lastDir.clear();
         deadlockCount.set(0);
         congestionCount.set(0);
