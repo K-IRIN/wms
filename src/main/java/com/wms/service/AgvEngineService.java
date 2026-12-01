@@ -873,7 +873,12 @@ public class AgvEngineService {
                     continue;
                 }
                 long waited = markWaiting(agv, task, null, "目标暂时不可达，等待通道恢复");
-                escalateWait(agv, task, waited, "目标暂时不可达且无法绕行", null);
+                // P0-1：月台门区被别的车占着 → 视为排队；门区空着还不可达 → 真不可达，照常回收
+                if (dockAreaBusy(agv, task)) {
+                    clearPath(agv.getId());
+                } else {
+                    escalateWait(agv, task, waited, "目标暂时不可达且无法绕行", null);
+                }
                 break;
             }
             String key = cellKey(next[0], next[1]);
@@ -1064,9 +1069,39 @@ public class AgvEngineService {
      *
      * @param blockerId 挡住路的车辆（回收后派单时会优先避开它，避免同一处反复堵住）
      */
+    /**
+     * 月台门区（门格或它的等待位）是否被其它车占着。
+     * 用来区分“排队等门”和“真的没路”——只对前者免回收。
+     */
+    private boolean dockAreaBusy(WmsAgvDevice agv, WmsAgvTask task) {
+        if (task == null || !layout.enabled()) {
+            return false;
+        }
+        int[] dock = loadCellOf(task);
+        if (dock == null || !layout.isDock(dock[0], dock[1])) {
+            return false;
+        }
+        Long selfId = agv == null ? null : agv.getId();
+        Long onDock = cellOwner.get(cellKey(dock[0], dock[1]));
+        if (onDock != null && !onDock.equals(selfId)) {
+            return true;
+        }
+        int[] wait = layout.waitOfDock(dock[0], dock[1]);
+        if (wait != null) {
+            Long onWait = cellOwner.get(cellKey(wait[0], wait[1]));
+            return onWait != null && !onWait.equals(selfId);
+        }
+        return false;
+    }
+
     private void escalateWait(WmsAgvDevice agv, WmsAgvTask task, long waited, String reason,
                                Long blockerId) {
         if (waited < WAIT_REPLAN_MS) {
+            return;
+        }
+        // P0-1：只有“门区被别的车占着”才算排队；门区空着仍不可达则继续走回收流程
+        if (dockAreaBusy(agv, task)) {
+            clearPath(agv.getId());
             return;
         }
         int stage = waitStage.merge(agv.getId(), 1, Integer::sum);
