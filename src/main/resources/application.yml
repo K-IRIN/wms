@@ -57,3 +57,5 @@ agv:
 wms:
   agv:
     layout: v1
+    # 设备通信接口层（M6.2）：simulator=软件模拟（默认）；tcp/mqtt 为预留实现，接入步骤见 docs/设备通信接口.md
+    transport: simulator

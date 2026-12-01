@@ -14,6 +14,7 @@ import com.wms.service.agv.AgvPathPlanner;
 import com.wms.service.agv.AgvPublisher;
 import com.wms.service.agv.AgvReservationTable;
 import com.wms.service.agv.AgvTaskLifecycle;
+import com.wms.service.agv.AgvTransport;
 import com.wms.service.agv.PathRegistry;
 import com.wms.service.agv.TrafficController;
 import com.wms.websocket.AgvWebSocketHandler;
@@ -153,6 +154,7 @@ public class AgvEngineService {
     private final PathRegistry pathRegistry;
     /** M2：布局 v2 拓扑（wms.agv.layout=v1 时 enabled=false，走旧规则） */
     private final AgvLayout layout;
+    private final AgvTransport transport;
     private final TrafficController traffic;
 
     /** 全局开关：false 时引擎休眠、不生成任务，系统表现与 v1.0 一致 */
@@ -477,6 +479,8 @@ public class AgvEngineService {
         stallRecycles.remove(task.getId());
         best.setStatus(AGV_RUNNING);
         deviceService.updateById(best);
+        transport.onDeviceStatus(best);
+        transport.dispatch(task, best);
         idleAgvs.remove(best);
         clearPath(best.getId());
         writeLog(best.getId(), task.getId(), "状态变更",
