@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
+import com.wms.dto.request.*;
 
 /**
  * 物料管理：分类树、物料 CRUD、Excel 导入导出
@@ -113,15 +114,17 @@ public class BasMaterialController {
     @OperationLog("新增分类")
     @RequireRole({"ADMIN", "MANAGER"})
     @PostMapping("/category/add")
-    public Result<Void> addCategory(@RequestBody WmsMaterialCategory category) {
-        category.setId(null);
-        if (category.getParentId() == null) {
-            category.setParentId(0L);
+    public Result<Void> addCategory(@RequestBody MaterialCategoryDTO req) {
+        WmsMaterialCategory entity = new WmsMaterialCategory();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        entity.setId(null);
+        if (entity.getParentId() == null) {
+            entity.setParentId(0L);
         }
-        if (category.getStatus() == null) {
-            category.setStatus(1);
+        if (entity.getStatus() == null) {
+            entity.setStatus(1);
         }
-        categoryService.save(category);
+        categoryService.save(entity);
         return Result.ok();
     }
 
@@ -129,11 +132,13 @@ public class BasMaterialController {
     @OperationLog("编辑分类")
     @RequireRole({"ADMIN", "MANAGER"})
     @PutMapping("/category/update")
-    public Result<Void> updateCategory(@RequestBody WmsMaterialCategory category) {
-        if (category.getId() == null) {
+    public Result<Void> updateCategory(@RequestBody MaterialCategoryDTO req) {
+        WmsMaterialCategory entity = new WmsMaterialCategory();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        if (entity.getId() == null) {
             throw new BizException("缺少分类ID");
         }
-        categoryService.updateById(category);
+        categoryService.updateById(entity);
         return Result.ok();
     }
 
@@ -236,13 +241,15 @@ public class BasMaterialController {
     @OperationLog("新增物料")
     @RequireRole({"ADMIN", "MANAGER"})
     @PostMapping("/add")
-    public Result<Void> add(@RequestBody WmsMaterial material) {
-        checkCodeUnique(material.getMaterialCode(), null);
-        material.setId(null);
-        if (material.getStatus() == null) {
-            material.setStatus(1);
+    public Result<Void> add(@RequestBody MaterialDTO req) {
+        WmsMaterial entity = new WmsMaterial();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        checkCodeUnique(entity.getMaterialCode(), null);
+        entity.setId(null);
+        if (entity.getStatus() == null) {
+            entity.setStatus(1);
         }
-        materialService.save(material);
+        materialService.save(entity);
         return Result.ok();
     }
 
@@ -250,12 +257,14 @@ public class BasMaterialController {
     @OperationLog("编辑物料")
     @RequireRole({"ADMIN", "MANAGER"})
     @PutMapping("/update")
-    public Result<Void> update(@RequestBody WmsMaterial material) {
-        if (material.getId() == null) {
+    public Result<Void> update(@RequestBody MaterialDTO req) {
+        WmsMaterial entity = new WmsMaterial();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        if (entity.getId() == null) {
             throw new BizException("缺少物料ID");
         }
-        checkCodeUnique(material.getMaterialCode(), material.getId());
-        materialService.updateById(material);
+        checkCodeUnique(entity.getMaterialCode(), entity.getId());
+        materialService.updateById(entity);
         return Result.ok();
     }
 

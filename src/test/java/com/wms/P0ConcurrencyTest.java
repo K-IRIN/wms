@@ -30,6 +30,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -57,6 +58,9 @@ class P0ConcurrencyTest {
 
     @Autowired
     private JwtUtils jwtUtils;
+
+    @Autowired
+    private com.wms.service.WmsWarehouseService warehouseService;
 
     @Autowired
     private MockMvc mockMvc;
@@ -115,8 +119,33 @@ class P0ConcurrencyTest {
                         .header("Authorization", "Bearer " + guestToken)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"warehouseCode\":\"WH-GUEST-T5\",\"warehouseName\":\"GUEST越权测试仓\"}"))
-                .andExpect(status().isOk())
+                // M10：业务异常改为真实 HTTP 状态（403），响应体仍保留 code=403
+                .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(403));
+    }
+
+    /** T6：请求体里带 status/createTime 不能改服务端字段（M10 DTO 白名单） */
+    @Test
+    @DisplayName("T6 请求体不能篡改 status/createTime")
+    void t6_bodyImmutable() throws Exception {
+        String token = jwtUtils.createToken(1L, "admin");
+        String code = "WH-T6-" + System.currentTimeMillis();
+        String body = "{\"warehouseCode\":\"" + code + "\",\"warehouseName\":\"T6仓\","
+                + "\"status\":9,\"createTime\":\"2000-01-01T00:00:00\"}";
+        mockMvc.perform(post("/base/warehouse/add")
+                        .header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.code").value(200));
+
+        com.wms.entity.WmsWarehouse saved = warehouseService.lambdaQuery()
+                .eq(com.wms.entity.WmsWarehouse::getWarehouseCode, code).one();
+        assertNotNull(saved, "仓库应已创建");
+        assertEquals(1, saved.getStatus(), "status 应被服务端置为 1，而不是请求体里的 9");
+        assertTrue(saved.getCreateTime() != null && saved.getCreateTime().getYear() > 2000,
+                "createTime 应由服务端生成，而不是请求体里的 2000 年");
+        warehouseService.removeById(saved.getId());
     }
 
     private static InboundCreateDTO newInboundOrder() {

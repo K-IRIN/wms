@@ -32,6 +32,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
+import com.wms.dto.request.*;
 
 /**
  * 供应商管理：CRUD + 合作状态管理（终止合作而非删除）+ Excel 导入导出
@@ -73,13 +74,15 @@ public class BasSupplierController {
     @OperationLog("新增供应商")
     @RequireRole({"ADMIN", "MANAGER"})
     @PostMapping("/add")
-    public Result<Void> add(@RequestBody WmsSupplier supplier) {
-        checkCodeUnique(supplier.getSupplierCode(), null);
-        supplier.setId(null);
-        if (supplier.getCooperateStatus() == null) {
-            supplier.setCooperateStatus(1);
+    public Result<Void> add(@RequestBody SupplierDTO req) {
+        WmsSupplier entity = new WmsSupplier();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        checkCodeUnique(entity.getSupplierCode(), null);
+        entity.setId(null);
+        if (entity.getCooperateStatus() == null) {
+            entity.setCooperateStatus(1);
         }
-        supplierService.save(supplier);
+        supplierService.save(entity);
         return Result.ok();
     }
 
@@ -87,12 +90,14 @@ public class BasSupplierController {
     @OperationLog("编辑供应商")
     @RequireRole({"ADMIN", "MANAGER"})
     @PutMapping("/update")
-    public Result<Void> update(@RequestBody WmsSupplier supplier) {
-        if (supplier.getId() == null) {
+    public Result<Void> update(@RequestBody SupplierDTO req) {
+        WmsSupplier entity = new WmsSupplier();
+        cn.hutool.core.bean.BeanUtil.copyProperties(req, entity);
+        if (entity.getId() == null) {
             throw new BizException("缺少供应商ID");
         }
-        checkCodeUnique(supplier.getSupplierCode(), supplier.getId());
-        supplierService.updateById(supplier);
+        checkCodeUnique(entity.getSupplierCode(), entity.getId());
+        supplierService.updateById(entity);
         return Result.ok();
     }
 

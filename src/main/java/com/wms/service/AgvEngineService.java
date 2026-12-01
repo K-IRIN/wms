@@ -245,6 +245,7 @@ public class AgvEngineService {
             = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<String, java.util.concurrent.atomic.AtomicInteger> breakTargets
             = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicLong failedTasks = new java.util.concurrent.atomic.AtomicLong();
     private final ConcurrentLinkedDeque<Long> tickDurations = new ConcurrentLinkedDeque<>();
 
     public boolean isEnabled() {
@@ -313,6 +314,7 @@ public class AgvEngineService {
         map.put("tickP99Ms", percentile(values, 99));
         map.put("tickMaxMs", values.length == 0 ? 0 : values[values.length - 1]);
         map.put("lastTickMs", values.length == 0 ? 0 : values[values.length - 1]);
+        map.put("failedTasks", failedTasks.get());
         map.put("assignStrategy", strategyCode);
         map.put("assignStrategyLabel", strategyLabel(strategyCode));
         map.put("deadlockCount", deadlockCount.get());
@@ -601,7 +603,13 @@ public class AgvEngineService {
         rebuildDockLanes(running);
         for (WmsAgvTask task : running) {
             WmsAgvDevice agv = agvById.get(task.getAgvId());
-            advanceTask(task, agv, waitGraph);
+            // M10：单任务异常不打断本轮其他任务（短事务在 lifecycle 内，失败只影响这一个任务）
+            try {
+                advanceTask(task, agv, waitGraph);
+            } catch (Exception e) {
+                failedTasks.incrementAndGet();
+                log.warn("任务推进失败 task={} err={}", task.getTaskNo(), e.getMessage());
+            }
         }
         // 已经不再等待的 AGV：清掉等待标识并通知前端
         sweepWaiting();
@@ -1993,8 +2001,8 @@ public class AgvEngineService {
     public Map<String, Object> resetSimulator(Integer agvCount, String strategy) {
         Long taskCount = taskService.lambdaQuery().count();
         int tasks = taskCount == null ? 0 : taskCount.intValue();
-        taskService.remove(null);
-        logService.remove(null);
+        taskService.remove(Wrappers.<WmsAgvTask>lambdaQuery().gt(WmsAgvTask::getId, 0L));
+        logService.remove(Wrappers.<WmsAgvLog>lambdaQuery().gt(WmsAgvLog::getId, 0L));
         if (strategy != null && !strategy.isBlank()) {
             setStrategy(strategy);
         }

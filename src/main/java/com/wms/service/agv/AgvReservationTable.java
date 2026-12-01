@@ -13,6 +13,7 @@ import java.util.concurrent.ConcurrentHashMap;
  *
  * <p>纯内存、非持久化：进程重启即清空，符合演示系统定位。
  */
+@org.springframework.stereotype.Component
 public class AgvReservationTable {
 
     /** 一条预约：谁占用、占用到第几个 tick（含） */
