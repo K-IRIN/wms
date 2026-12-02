@@ -510,11 +510,14 @@ async function cancelShelf(item) {
 }
 
 async function audit(approve) {
-  if (approve && agvRunning.value) {
-    const t = agvTasks.value.find((x) => x.status <= 5)
-    ElMessage.warning(`搬运任务 ${t?.taskNo || ''} 尚未完成（${agvTaskText(t?.status)}），请等待 AGV 送达后再审核`)
+  if (approve && detail.value) {
+    // 审核前强制拉一次最新搬运状态，避免抽屉里的缓存导致“已送达仍被拦”
     await loadAgvTasks(detail.value.orderNo)
-    return
+    if (agvRunning.value) {
+      const t = agvTasks.value.find((x) => x.status <= 5)
+      ElMessage.warning(`搬运任务 ${t?.taskNo || ''} 尚未完成（${agvTaskText(t?.status)}），请等待 AGV 送达后再审核`)
+      return
+    }
   }
   auditing.value = true
   try {

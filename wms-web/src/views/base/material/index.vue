@@ -76,9 +76,16 @@
         <el-table-column prop="locations" label="存放库位" min-width="150">
           <template #default="{ row }">
             <div v-if="row.locations && row.locations !== '-'" class="location-text">
-              <div v-for="loc in row.locations.split(' / ')" :key="loc" class="loc-item">
+              <div v-for="loc in row.locations.split(' / ').slice(0, 2)" :key="loc" class="loc-item">
                 <el-icon class="loc-icon"><MapLocation /></el-icon>{{ loc }}
               </div>
+              <el-tooltip
+                v-if="row.locations.split(' / ').length > 2"
+                :content="row.locations.split(' / ').join('、')"
+                placement="top"
+              >
+                <div class="loc-item loc-more">等 {{ row.locations.split(' / ').length }} 个库位</div>
+              </el-tooltip>
             </div>
             <span v-else class="no-location">暂无库存</span>
           </template>
@@ -470,6 +477,10 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+.loc-more {
+  color: #909399;
+  cursor: default;
 }
 .loc-item {
   display: inline-flex;
