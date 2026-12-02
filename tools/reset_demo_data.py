@@ -170,6 +170,88 @@ def reset_devices():
             % (enabled, p["x"], p["y"], p["x"], p["y"], dev_id))
 
 
+def seed_inventory():
+    """给 12 个空货架铺上多物料库存，让看板/库存页有内容（演示数据，可 repeat）。"""
+    # 只在"已有货"的货架上加不同物料，避免占用留白的空闲货架（否则上架验收会缺空位）
+    rows = mysql(
+        "SELECT DISTINCT location_id FROM wms_inventory WHERE quantity>0 "
+        "ORDER BY location_id LIMIT 8")
+    locs = [int(x) for x in rows.splitlines() if x.strip()]
+    if not locs:
+        print("  ! 没有已占用货架，跳过铺库存")
+        return 0
+    # 物料 id 不连续（有删除），必须从库里取真实 id
+    mrows = mysql("SELECT id FROM wms_material WHERE status=1 ORDER BY id")
+    mids = [int(x) for x in mrows.splitlines() if x.strip()]
+    if not mids:
+        print("  ! 没有可用物料，跳过铺库存")
+        return 0
+    n = 0
+    for idx, loc in enumerate(locs):
+        for j in range(2):
+            mid = mids[(idx * 2 + j) % len(mids)]
+            qty = 90 + (idx * 137 + j * 41) % 700
+            mysql(
+                "INSERT INTO wms_inventory (warehouse_id, location_id, material_id, quantity, frozen_qty) "
+                "VALUES (1, %d, %d, %d, 0) ON DUPLICATE KEY UPDATE quantity=%d, frozen_qty=0"
+                % (loc, mid, qty, qty))
+            n += 1
+    print("  已铺演示库存：%d 条（8 个货架 × 2 种物料，物料 1..12）" % n)
+    return n
+
+
+def seed_history(days=7, per_day=3):
+    """造过去 N 天的"已完成"出入库单，让趋势图有形状；按备注可重复清理。"""
+    import datetime
+    mysql("DELETE FROM wms_inbound_item WHERE order_id IN "
+          "(SELECT id FROM wms_inbound_order WHERE remark LIKE '演示-历史%%')")
+    mysql("DELETE FROM wms_outbound_item WHERE order_id IN "
+          "(SELECT id FROM wms_outbound_order WHERE remark LIKE '演示-历史%%')")
+    mysql("DELETE FROM wms_inbound_order WHERE remark LIKE '演示-历史%%'")
+    mysql("DELETE FROM wms_outbound_order WHERE remark LIKE '演示-历史%%'")
+
+    today = datetime.date.today()
+    made = 0
+    for d in range(days, 0, -1):
+        day = today - datetime.timedelta(days=d)
+        ds = day.strftime("%Y%m%d")
+        for k in range(per_day):
+            mid = 1 + (d * 3 + k) % 12
+            qty = 4 + (d * 5 + k * 3) % 12
+            price = 8 + (k % 5) * 4
+            amount = qty * price
+            no = "RK%s%02d%02d" % (ds, d, k)
+            ts = "%s %02d:%02d:00" % (day.strftime("%Y-%m-%d"), 9 + k * 2, 15 + d % 40)
+            mysql(
+                "INSERT INTO wms_inbound_order (order_no, supplier_id, warehouse_id, order_date, "
+                "total_amount, status, applicant, auditor, audit_time, remark, create_time, update_time) "
+                "VALUES ('%s', 1, 1, '%s', %.2f, 3, '演示数据', '演示数据', '%s', '演示-历史-入库', '%s', '%s')"
+                % (no, day, amount, ts, ts, ts))
+            oid = mysql("SELECT id FROM wms_inbound_order WHERE order_no='%s'" % no).strip()
+            mysql(
+                "INSERT INTO wms_inbound_item (order_id, material_id, quantity, price, amount, "
+                "quality_status, shelf_status) VALUES (%s, %d, %d, %.2f, %.2f, 1, 1)"
+                % (oid, mid, qty, price, amount))
+            made += 1
+
+            ono = "CK%s%02d%02d" % (ds, d, k)
+            oamount = (qty - 1) * (price + 2)
+            mysql(
+                "INSERT INTO wms_outbound_order (order_no, customer_id, warehouse_id, order_date, "
+                "total_amount, status, pick_status, review_status, applicant, auditor, audit_time, "
+                "remark, create_time, update_time) "
+                "VALUES ('%s', 1, 1, '%s', %.2f, 3, 2, 1, '演示数据', '演示数据', '%s', "
+                "'演示-历史-出库', '%s', '%s')"
+                % (ono, day, oamount, ts, ts, ts))
+            ooid = mysql("SELECT id FROM wms_outbound_order WHERE order_no='%s'" % ono).strip()
+            mysql(
+                "INSERT INTO wms_outbound_item (order_id, material_id, quantity, picked_qty, price, amount) "
+                "VALUES (%s, %d, %d, %d, %.2f, %.2f)"
+                % (ooid, mid, qty - 1, qty - 1, price + 2, oamount))
+    print("  已造演示历史单：入库 %d 张、出库 %d 张（近 %d 天）" % (made, made, days))
+    return made
+
+
 def seed_demo(count):
     """通过真实接口补少量"待审核"演示单，让列表看起来像在用的系统。"""
     sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -184,12 +266,19 @@ def seed_demo(count):
         print("  ! 未拿到 token，跳过 seed")
         return 0
     today = time.strftime("%Y-%m-%d")
+    # 幂等：先作废上一轮 seed 的演示单，避免重复堆叠
+    mysql("UPDATE wms_inbound_order SET invalid_flag=1, invalid_reason='演示数据重置（重复 seed）' "
+          "WHERE remark LIKE '演示-12月%%' AND invalid_flag=0")
+    mysql("UPDATE wms_outbound_order SET invalid_flag=1, invalid_reason='演示数据重置（重复 seed）' "
+          "WHERE remark LIKE '演示-12月%%' AND invalid_flag=0")
     made = 0
+    mrows = mysql("SELECT id FROM wms_material WHERE status=1 ORDER BY id")
+    mids = [int(x) for x in mrows.splitlines() if x.strip()] or [1]
     for i in range(count):
         body = {
             "supplierId": 1, "warehouseId": 1, "orderDate": today,
             "remark": "演示-12月-%02d" % (i + 1),
-            "items": [{"materialId": 1 + (i % 6), "quantity": 5 + i, "price": 10.0 + i}],
+            "items": [{"materialId": mids[i % len(mids)], "quantity": 3 + i, "price": 10.0 + i * 2}],
         }
         res = A.request("POST", "/inbound/create", body, token=tok)
         if res.get("code") == 200:
@@ -203,7 +292,7 @@ def seed_demo(count):
         body = {
             "customerId": 1, "warehouseId": 1, "orderDate": today,
             "remark": "演示-12月-出库-%02d" % (i + 1),
-            "items": [{"materialId": 1, "quantity": 2 + i, "price": 12.0}],
+            "items": [{"materialId": mids[i % len(mids)], "quantity": 1 + i, "price": 12.0}],
         }
         res = A.request("POST", "/outbound/create", body, token=tok)
         if res.get("code") == 200:
@@ -238,7 +327,11 @@ def main():
         return 0
 
     apply_reset()
-    seeded = seed_demo(args.seed) if (args.seed and before["入库-待审核"] == 0) else 0
+    seeded = 0
+    if args.seed:
+        seed_inventory()
+        seed_history()
+        seeded = seed_demo(args.seed)
 
     after = snapshot()
     print_table("重置后", after)

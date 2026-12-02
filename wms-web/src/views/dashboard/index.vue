@@ -296,7 +296,8 @@ function renderPie() {
     legend: { bottom: 0, type: 'scroll' },
     series: [{
       type: 'pie', radius: ['40%', '68%'], center: ['50%', '46%'],
-      data, label: { formatter: '{b}\n{d}%' },
+      data, label: { formatter: '{d}%', fontSize: 11, overflow: 'none' },
+      labelLine: { length: 8, length2: 6 },
       emphasis: { itemStyle: { shadowBlur: 10, shadowColor: 'rgba(0,0,0,0.3)' } }
     }]
   }, true)
