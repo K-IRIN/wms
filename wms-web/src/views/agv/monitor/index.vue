@@ -110,7 +110,7 @@
             </template>
           </el-table-column>
         </el-table>
-        <el-pagination style="margin-top: 10px; justify-content: flex-end" background small
+        <el-pagination style="margin-top: 10px; justify-content: flex-end" background size="small"
           layout="total, prev, pager, next" :total="alertTotal" v-model:current-page="alertPage"
           :page-size="8" @current-change="loadAlerts" />
       </div>
@@ -129,7 +129,7 @@
         </el-table-column>
         <el-table-column prop="content" label="内容" min-width="180" show-overflow-tooltip />
       </el-table>
-      <el-pagination style="margin-top: 12px; justify-content: flex-end" background small
+      <el-pagination style="margin-top: 12px; justify-content: flex-end" background size="small"
         layout="total, prev, pager, next" :total="logTotal" v-model:current-page="logPage" :page-size="8"
         @current-change="loadLogs" />
     </el-drawer>

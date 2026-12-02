@@ -10,7 +10,7 @@
           </span>
         </div>
         <div class="map-stats">
-          <div class="stat-chip"><span class="num">{{ agvList.length }}</span>设备总数</div>
+          <div class="stat-chip"><span class="num">{{ enabledAgvList.length }}<i class="sub">/{{ agvList.length }}</i></span>启用设备</div>
           <div class="stat-chip" style="--c:#4f8dff"><span class="num">{{ countByStatus(1) }}</span>运行中</div>
           <div class="stat-chip" style="--c:#e6a23c"><span class="num">{{ countByStatus(2) }}</span>充电中</div>
           <div class="stat-chip" style="--c:#f56c6c"><span class="num">{{ countByStatus(3) }}</span>故障</div>
@@ -184,6 +184,7 @@ const statusMap = {
   3: { text: '故障', type: 'danger' }
 }
 const agvList = computed(() => agvStore.agvList)
+const enabledAgvList = computed(() => agvList.value.filter(a => a.enabled !== 0))
 // 阶段 4.6：等待让行状态（WS waiting 消息维护）
 const isWaiting = (id) => agvStore.isWaiting(id)
 const waitingOf = (id) => agvStore.waiting[id]
@@ -650,5 +651,13 @@ onMounted(async () => {
   width: 1px;
   height: 14px;
   background: rgba(219, 230, 255, 0.2);
+}
+
+.stat-chip .num .sub {
+  font-size: 12px;
+  font-weight: 500;
+  font-style: normal;
+  opacity: 0.65;
+  margin-left: 2px;
 }
 </style>
